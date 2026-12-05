@@ -1,4 +1,4 @@
-/* 九尾狐寶藏 — 網頁介面。遊戲數學全在 engine.js（window.SlotEngine），這裡只負責畫面、音訊與存檔。 */
+/* 九尾狐寶藏 Cascading — 網頁介面。遊戲數學全在 engine.js（window.SlotEngine），這裡只負責畫面、音訊與存檔。 */
 (function () {
   'use strict';
 

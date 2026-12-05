@@ -1,4 +1,4 @@
-/* 九尾狐寶藏 — 原創 slot 引擎（5x5 相連消除）。同一份程式碼供網頁（app.js）與 Node 模擬（sim.js）使用。
+/* 九尾狐寶藏 Cascading — 原創 slot 引擎（5x5 相連消除）。同一份程式碼供網頁（app.js）與 Node 模擬（sim.js）使用。
  * 這裡只放遊戲邏輯與數學，不碰任何 DOM；畫面相關設定在 app.js 的 SYMBOL_VIEW。 */
 (function (root) {
   'use strict';

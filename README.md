@@ -1,4 +1,4 @@
-# 九尾狐寶藏 Demo
+# 九尾狐寶藏 Cascading
 
 原創 5×5 連鎖消除 Slot 示範（虛擬點數，無真實金錢）。純 HTML / CSS / JavaScript，無框架、無建置步驟。
 
