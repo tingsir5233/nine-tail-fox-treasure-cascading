@@ -1,35 +1,45 @@
-/* 九尾狐寶藏 — 原創 slot 引擎（5x5 相連消除）。同一份程式碼供網頁與 Node 模擬使用。 */
+/* 九尾狐寶藏 — 原創 slot 引擎（5x5 相連消除）。同一份程式碼供網頁（app.js）與 Node 模擬（sim.js）使用。
+ * 這裡只放遊戲邏輯與數學，不碰任何 DOM；畫面相關設定在 app.js 的 SYMBOL_VIEW。 */
 (function (root) {
   'use strict';
-  const ROWS = 5, COLS = 5, N = 25;
-  const WILD = 8, BONUS = 9, EMPTY = -1;
-  const NAMES = ['玉珠', '藍寶', '翡翠', '紫晶', '貓頭鷹', '金虎', '赤龍', '九尾狐'];
 
-  // 賠付表：相連 5,6,7,8,9,10,11,12+ 個，單位為「總投注倍數」，已含 payScale 前的基礎值
-  const BASE_PAY = [
-    [0.10, 0.20, 0.35, 0.60, 1.00, 2.00, 3.50, 5],
-    [0.12, 0.25, 0.45, 0.75, 1.20, 2.40, 4.00, 6],
-    [0.15, 0.30, 0.55, 0.90, 1.50, 3.00, 5.00, 8],
-    [0.20, 0.40, 0.70, 1.10, 2.00, 4.00, 7.00, 10],
-    [0.25, 0.50, 0.90, 1.50, 2.50, 5.00, 9.00, 14],
-    [0.30, 0.60, 1.10, 1.80, 3.00, 6.00, 11.0, 18],
-    [0.40, 0.80, 1.40, 2.40, 4.00, 8.00, 15.0, 25],
-    [0.50, 1.00, 1.80, 3.00, 5.00, 10.0, 20.0, 40],
+  /* ---------- 盤面 ---------- */
+  const ROWS = 5, COLS = 5, N = ROWS * COLS;
+  const EMPTY = -1;
+
+  /* ---------- 符號表（唯一資料來源） ----------
+   * id = 陣列索引。weight：出現權重；pay：相連 PAY_MIN..PAY_MAX(+) 個的基礎賠付（投注倍數，未乘 payScale）。
+   * 要新增/調整一般符號，只改這張表；記得在 app.js 的 SYMBOL_VIEW 補上外觀。 */
+  const PAY_MIN = 5, PAY_MAX = 12; // pay 欄位對應 5,6,…,11,12+
+  const SYMBOLS = [
+    { name: '玉珠',   weight: 26, pay: [0.10, 0.20, 0.35, 0.60, 1.00, 2.00, 3.50, 5] },
+    { name: '藍寶',   weight: 22, pay: [0.12, 0.25, 0.45, 0.75, 1.20, 2.40, 4.00, 6] },
+    { name: '翡翠',   weight: 18, pay: [0.15, 0.30, 0.55, 0.90, 1.50, 3.00, 5.00, 8] },
+    { name: '紫晶',   weight: 14, pay: [0.20, 0.40, 0.70, 1.10, 2.00, 4.00, 7.00, 10] },
+    { name: '貓頭鷹', weight: 10, pay: [0.25, 0.50, 0.90, 1.50, 2.50, 5.00, 9.00, 14] },
+    { name: '金虎',   weight: 8,  pay: [0.30, 0.60, 1.10, 1.80, 3.00, 6.00, 11.0, 18] },
+    { name: '赤龍',   weight: 6,  pay: [0.40, 0.80, 1.40, 2.40, 4.00, 8.00, 15.0, 25] },
+    { name: '九尾狐', weight: 4,  pay: [0.50, 1.00, 1.80, 3.00, 5.00, 10.0, 20.0, 40] },
   ];
+  const SYM_COUNT = SYMBOLS.length;
+  const WILD = SYM_COUNT, BONUS = SYM_COUNT + 1; // 特殊符號排在一般符號之後
 
+  /* ---------- 可調參數（sim.js 可用 JSON 覆寫任一欄位） ---------- */
   const DEFAULT = {
-    weights: [26, 22, 18, 14, 10, 8, 6, 4], // 8 種符號的出現權重
-    wildW: 4.0,        // 初始盤面 Wild 權重
-    bonusW: 1.6,       // 初始盤面（主遊戲）Bonus 權重
-    payScale: 2.16,    // 全域賠付縮放，用 Node 模擬校正到目標 RTP
-    maxMult: 1024,     // 倍率上限
-    cap: 50000,        // 單回合最高贏分（投注倍數）
-    blessP: 1 / 50,    // 狐仙祝福：回合開始時隨機提升倍率階段的機率
-    fsSpins: { 3: 8, 4: 10, 5: 12 },
-    minCluster: 5,
+    weights: SYMBOLS.map(s => s.weight), // 一般符號權重（預設取自 SYMBOLS）
+    wildW: 4.0,                 // 初始盤面 Wild 權重
+    bonusW: 1.6,                // 初始盤面（主遊戲）Bonus 權重
+    payScale: 2.16,             // 全域賠付縮放，用 Node 模擬校正到目標 RTP
+    maxMult: 1024,              // 連鎖倍率上限
+    cap: 50000,                 // 單回合最高贏分（投注倍數）
+    blessP: 1 / 50,             // 狐仙祝福：回合開始時提升倍率的機率
+    blessMaxLv: 3,              // 狐仙祝福最多提升幾階（1..blessMaxLv，每階 ×2）
+    fsSpins: { 3: 8, 4: 10, 5: 12 }, // BONUS 數 → 免費旋轉次數；最小的 key 為觸發門檻，最大的 key 以上同值
+    minCluster: PAY_MIN,        // 最少相連數（不可小於 PAY_MIN）
   };
 
-  function makeRng(seed) { // mulberry32，供模擬重現
+  /* ---------- 亂數 ---------- */
+  function makeRng(seed) { // mulberry32，可重現，供模擬用
     let a = seed >>> 0;
     return function () {
       a = (a + 0x6D2B79F5) >>> 0;
@@ -39,24 +49,36 @@
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
   }
-  function cryptoRng() {
+  function cryptoRng() { // 實際遊玩用
     const buf = new Uint32Array(1);
     return function () {
-      (root.crypto || root.msCrypto).getRandomValues(buf);
+      root.crypto.getRandomValues(buf);
       return buf[0] / 4294967296;
     };
   }
 
+  /* ---------- 盤面工具 ---------- */
+  // 每格的上下左右鄰格，只算一次
+  const NEIGHBORS = Array.from({ length: N }, (_, i) => {
+    const r = (i / COLS) | 0, c = i % COLS, out = [];
+    if (r > 0) out.push(i - COLS);
+    if (r < ROWS - 1) out.push(i + COLS);
+    if (c > 0) out.push(i - 1);
+    if (c < COLS - 1) out.push(i + 1);
+    return out;
+  });
+
   function drawSymbol(rng, cfg, allowWild, allowBonus) {
+    const w = cfg.weights;
     let total = 0;
-    for (const w of cfg.weights) total += w;
+    for (const x of w) total += x;
     if (allowWild) total += cfg.wildW;
     if (allowBonus) total += cfg.bonusW;
     let r = rng() * total;
-    for (let i = 0; i < 8; i++) { r -= cfg.weights[i]; if (r < 0) return i; }
+    for (let i = 0; i < w.length; i++) { r -= w[i]; if (r < 0) return i; }
     if (allowWild) { r -= cfg.wildW; if (r < 0) return WILD; }
-    if (allowBonus) { return BONUS; }
-    return 7;
+    if (allowBonus) return BONUS;
+    return w.length - 1; // 浮點誤差保底
   }
 
   function fillGrid(rng, cfg, allowBonus) {
@@ -65,23 +87,20 @@
     return g;
   }
 
-  function neighbors(i) {
-    const r = (i / COLS) | 0, c = i % COLS, out = [];
-    if (r > 0) out.push(i - COLS);
-    if (r < ROWS - 1) out.push(i + COLS);
-    if (c > 0) out.push(i - 1);
-    if (c < COLS - 1) out.push(i + 1);
-    return out;
-  }
-
   function payFor(sym, size, cfg) {
-    const idx = Math.min(size, 12) - 5;
-    return BASE_PAY[sym][idx] * cfg.payScale;
+    return SYMBOLS[sym].pay[Math.min(size, PAY_MAX) - PAY_MIN] * cfg.payScale;
   }
 
+  function freeSpinsFor(bonusCount, cfg) {
+    const keys = Object.keys(cfg.fsSpins).map(Number);
+    if (bonusCount < Math.min(...keys)) return 0;
+    return cfg.fsSpins[Math.min(bonusCount, Math.max(...keys))];
+  }
+
+  // 找出所有 ≥ minCluster 的相連群組（Wild 可替代任一一般符號）。回傳 [{ sym, cells(遞增), pay }]
   function findClusters(grid, cfg) {
     const res = [];
-    for (let s = 0; s < 8; s++) {
+    for (let s = 0; s < SYM_COUNT; s++) {
       const seen = new Array(N).fill(false);
       for (let i = 0; i < N; i++) {
         if (grid[i] !== s || seen[i]) continue;
@@ -90,47 +109,51 @@
         while (q.length) {
           const cur = q.pop();
           cells.push(cur);
-          for (const n of neighbors(cur)) {
+          for (const n of NEIGHBORS[cur]) {
             if (!seen[n] && (grid[n] === s || grid[n] === WILD)) { seen[n] = true; q.push(n); }
           }
         }
         if (cells.length >= cfg.minCluster) {
-          res.push({ sym: s, cells: cells.sort((a, b) => a - b), size: cells.length, pay: payFor(s, cells.length, cfg) });
+          res.push({ sym: s, cells: cells.sort((a, b) => a - b), pay: payFor(s, cells.length, cfg) });
         }
       }
     }
     return res;
   }
 
-  // 消除後：指定一格生成 Wild，其餘下落補位。回傳新盤面與每格下落格數（供動畫）
+  // 消除 removed，並把 wildAt 那格變成 Wild，其餘下落、上方補新符號。
+  // 回傳 { grid, fall(每格下落幾列，供動畫), wildNew(Wild 落定後的位置) }
   function collapse(grid, removed, wildAt, rng, cfg) {
     const g = grid.slice();
     for (const i of removed) g[i] = EMPTY;
     if (wildAt >= 0) g[wildAt] = WILD;
-    const out = new Array(N), fall = new Array(N).fill(0), fresh = new Array(N).fill(false);
+    const out = new Array(N), fall = new Array(N).fill(0);
     let wildNew = -1;
     for (let c = 0; c < COLS; c++) {
-      const col = [];
-      for (let r = ROWS - 1; r >= 0; r--) { const v = g[r * COLS + c]; if (v !== EMPTY) col.push({ v, r, w: (r * COLS + c) === wildAt }); }
       let write = ROWS - 1;
-      for (const item of col) { out[write * COLS + c] = item.v; fall[write * COLS + c] = write - item.r; if (item.w) wildNew = write * COLS + c; write--; }
+      for (let r = ROWS - 1; r >= 0; r--) { // 由下往上，把留下的符號往下壓
+        const from = r * COLS + c;
+        if (g[from] === EMPTY) continue;
+        const to = write * COLS + c;
+        out[to] = g[from];
+        fall[to] = write - r;
+        if (from === wildAt) wildNew = to;
+        write--;
+      }
       const missing = write + 1;
-      for (let r = write; r >= 0; r--) {
+      for (let r = write; r >= 0; r--) { // 空出來的格子從盤面上方落入
         out[r * COLS + c] = drawSymbol(rng, cfg, false, false);
-        fall[r * COLS + c] = missing + (write - r) + 0; // 從盤面上方落入
-        fresh[r * COLS + c] = true;
+        fall[r * COLS + c] = missing + (write - r);
       }
     }
-    return { grid: out, fall, fresh, wildNew };
+    return { grid: out, fall, wildNew };
   }
 
-  /**
-   * 玩一次旋轉（含連鎖）。state.mult 為目前倍率，record 為 true 時回傳完整步驟供動畫。
-   * 回傳 { win（倍率前已累加的投注倍數）, steps, bonusCount, mult }
-   */
+  // 一段連鎖：反覆找群組→計分→消除補位，直到沒有獲勝或達上限。會修改 state.mult / state.capped。
+  // record 為 true 時把每一步推進 steps 供動畫。回傳 { win（投注倍數） }
   function cascade(rng, cfg, grid, state, record, steps, capLeft) {
     let win = 0;
-    while (true) {
+    for (;;) {
       const clusters = findClusters(grid, cfg);
       if (!clusters.length) break;
       let stepWin = 0;
@@ -138,49 +161,91 @@
       stepWin *= state.mult;
       if (win + stepWin >= capLeft) { stepWin = capLeft - win; state.capped = true; }
       win += stepWin;
-      const removedSet = new Set();
-      for (const c of clusters) for (const i of c.cells) removedSet.add(i);
-      const removed = [...removedSet];
+      const removed = [...new Set(clusters.flatMap(c => c.cells))];
       const wildAt = removed[Math.floor(rng() * removed.length)];
       const col = collapse(grid, removed, wildAt, rng, cfg);
-      if (record) steps.push({ type: 'win', before: grid.slice(), clusters, mult: state.mult, stepWin, removed, wildAt, wildNew: col.wildNew, after: col.grid, fall: col.fall, fresh: col.fresh });
+      if (record) steps.push({ type: 'win', clusters, mult: state.mult, stepWin, removed, after: col.grid, fall: col.fall, wildNew: col.wildNew });
       grid = col.grid;
       if (state.capped) break;
       state.mult = Math.min(state.mult * 2, cfg.maxMult);
     }
-    return { win, grid };
+    return { win };
   }
 
+  /**
+   * 玩一回合（主遊戲 + 可能的免費旋轉）。金額單位皆為「投注倍數」。
+   * 回傳 { win, base, free, bonusCount, freeSpins, blessed(提升階數), capped, steps }
+   * steps（record 為 true 才有內容）：
+   *   { type:'spin',      grid, mult, blessed }
+   *   { type:'freeStart', spins }
+   *   { type:'freeSpin',  index, total, grid, mult }
+   *   { type:'win',       clusters, mult, stepWin, removed, after, fall, wildNew }
+   */
   function playRound(rng, cfg, record) {
     cfg = cfg || DEFAULT;
-    const out = { win: 0, base: 0, free: 0, steps: [], bonusCount: 0, freeSpins: 0, blessed: 0, capped: false };
+    const out = { win: 0, base: 0, free: 0, bonusCount: 0, freeSpins: 0, blessed: 0, capped: false, steps: [] };
     const state = { mult: 1, capped: false };
-    let grid = fillGrid(rng, cfg, true);
+    const grid = fillGrid(rng, cfg, true);
     if (rng() < cfg.blessP) {
-      const lv = 1 + Math.floor(rng() * 3);
-      state.mult = Math.min(Math.pow(2, lv), cfg.maxMult);
+      const lv = 1 + Math.floor(rng() * cfg.blessMaxLv);
+      state.mult = Math.min(2 ** lv, cfg.maxMult);
       out.blessed = lv;
     }
     if (record) out.steps.push({ type: 'spin', grid: grid.slice(), mult: state.mult, blessed: out.blessed });
     out.bonusCount = grid.filter(x => x === BONUS).length;
-    let r = cascade(rng, cfg, grid, state, record, out.steps, cfg.cap);
-    out.base = r.win; out.win = r.win;
-    if (!state.capped && out.bonusCount >= 3) {
-      const n = cfg.fsSpins[Math.min(out.bonusCount, 5)];
+    out.base = out.win = cascade(rng, cfg, grid, state, record, out.steps, cfg.cap).win;
+
+    const n = state.capped ? 0 : freeSpinsFor(out.bonusCount, cfg);
+    if (n) {
       out.freeSpins = n;
-      state.mult = 1;
-      if (record) out.steps.push({ type: 'freeStart', spins: n, mult: 1 });
+      state.mult = 1; // 免費旋轉從 ×1 起算，期間不重置
+      if (record) out.steps.push({ type: 'freeStart', spins: n });
       for (let s = 0; s < n && !state.capped; s++) {
         const g = fillGrid(rng, cfg, false);
         if (record) out.steps.push({ type: 'freeSpin', index: s + 1, total: n, grid: g.slice(), mult: state.mult });
-        const rr = cascade(rng, cfg, g, state, record, out.steps, cfg.cap - out.win);
-        out.free += rr.win; out.win += rr.win;
+        const w = cascade(rng, cfg, g, state, record, out.steps, cfg.cap - out.win).win;
+        out.free += w; out.win += w;
       }
     }
     out.capped = state.capped;
     return out;
   }
 
-  const api = { ROWS, COLS, N, WILD, BONUS, EMPTY, NAMES, BASE_PAY, DEFAULT, makeRng, cryptoRng, findClusters, collapse, playRound, payFor };
+  /* ---------- 模擬統計（網頁與 sim.js 共用） ---------- */
+  const WIN_BINS = [[1, '0-1'], [5, '1-5'], [20, '5-20'], [100, '20-100'], [1000, '100-1000'], [Infinity, '1000+']];
+
+  function createStats() {
+    const dist = { '0': 0 };
+    for (const [, label] of WIN_BINS) dist[label] = 0;
+    return { spins: 0, tot: 0, base: 0, free: 0, sq: 0, hit: 0, bonus: 0, caps: 0, bless: 0, max: 0, dist };
+  }
+
+  function addStats(st, r) {
+    const w = r.win;
+    st.spins++; st.tot += w; st.base += r.base; st.free += r.free; st.sq += w * w;
+    if (w > 0) st.hit++;
+    if (r.freeSpins) st.bonus++;
+    if (r.capped) st.caps++;
+    if (r.blessed) st.bless++;
+    if (w > st.max) st.max = w;
+    st.dist[w === 0 ? '0' : WIN_BINS.find(([hi]) => w < hi)[1]]++;
+  }
+
+  // 百分比欄位單位為 %；stderrRTP 為 1 個標準誤（%）
+  function summarize(st) {
+    const n = st.spins, mean = st.tot / n, sd = Math.sqrt(Math.max(0, st.sq / n - mean * mean));
+    return {
+      spins: n, RTP: mean * 100, baseRTP: st.base / n * 100, freeRTP: st.free / n * 100,
+      hitFreq: st.hit / n * 100, bonusEvery: st.bonus ? Math.round(n / st.bonus) : Infinity,
+      maxWin: st.max, caps: st.caps, stdev: sd, blessFreq: st.bless / n * 100,
+      stderrRTP: sd / Math.sqrt(n) * 100, dist: st.dist,
+    };
+  }
+
+  const api = {
+    ROWS, COLS, N, WILD, BONUS, SYMBOLS, PAY_MIN, PAY_MAX, DEFAULT,
+    makeRng, cryptoRng, playRound, payFor, freeSpinsFor, findClusters,
+    createStats, addStats, summarize,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SlotEngine = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
