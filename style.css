@@ -4,7 +4,8 @@
 html,body{margin:0;height:100%}
 body{background:#0b1226;color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif;overflow-x:hidden}
 button{font:inherit;color:inherit;cursor:pointer}
-@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+/* 減少動態效果：關閉裝飾動畫，但保留符號下落（.cell 由 app.js 內嵌 transition 控制），否則看不出盤面在轉動 */
+@media (prefers-reduced-motion:reduce){*:not(.cell),*::before,*::after{animation:none!important;transition:none!important}}
 /* ===== 遊戲畫面 ===== */
 .scene{position:relative;min-height:100vh;display:flex;flex-direction:column;overflow:hidden;
   background:radial-gradient(900px 520px at 22% 8%,rgba(255,236,170,.22),transparent 60%),linear-gradient(180deg,#2a1b5e 0%,#1c2a63 38%,#134a58 72%,#0b2a35 100%)}
