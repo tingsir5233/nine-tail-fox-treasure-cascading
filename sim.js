@@ -1,5 +1,5 @@
 // 命令列 RTP 模擬：node sim.js <局數> <種子> '<設定JSON>'
-// 設定 JSON 會覆寫 engine.js 的 DEFAULT，例如 '{"payScale":2.2}'
+// 設定 JSON 會覆寫 engine.js 的 DEFAULT，例如 '{"wildW":4.2}'
 const E = require('./engine.js');
 
 const n = +process.argv[2] || 2000000;

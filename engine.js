@@ -8,18 +8,18 @@
   const EMPTY = -1;
 
   /* ---------- 符號表（唯一資料來源） ----------
-   * id = 陣列索引。weight：出現權重；pay：相連 PAY_MIN..PAY_MAX(+) 個的基礎賠付（投注倍數，未乘 payScale）。
+   * id = 陣列索引。weight：出現權重；pay：相連 PAY_MIN..PAY_MAX(+) 個的賠付（投注倍數，畫面直接顯示這些數字）。
    * 要新增/調整一般符號，只改這張表；記得在 app.js 的 SYMBOL_VIEW 補上外觀。 */
   const PAY_MIN = 5, PAY_MAX = 12; // pay 欄位對應 5,6,…,11,12+
   const SYMBOLS = [
-    { name: '玉珠',   weight: 26, pay: [0.10, 0.20, 0.35, 0.60, 1.00, 2.00, 3.50, 5] },
-    { name: '藍寶',   weight: 22, pay: [0.12, 0.25, 0.45, 0.75, 1.20, 2.40, 4.00, 6] },
-    { name: '翡翠',   weight: 18, pay: [0.15, 0.30, 0.55, 0.90, 1.50, 3.00, 5.00, 8] },
-    { name: '紫晶',   weight: 14, pay: [0.20, 0.40, 0.70, 1.10, 2.00, 4.00, 7.00, 10] },
-    { name: '貓頭鷹', weight: 10, pay: [0.25, 0.50, 0.90, 1.50, 2.50, 5.00, 9.00, 14] },
-    { name: '金虎',   weight: 8,  pay: [0.30, 0.60, 1.10, 1.80, 3.00, 6.00, 11.0, 18] },
-    { name: '赤龍',   weight: 6,  pay: [0.40, 0.80, 1.40, 2.40, 4.00, 8.00, 15.0, 25] },
-    { name: '九尾狐', weight: 4,  pay: [0.50, 1.00, 1.80, 3.00, 5.00, 10.0, 20.0, 40] },
+    { name: '玉珠',   weight: 26, pay: [0.2, 0.4, 0.8, 1.2, 2,  4,  7.5, 10] },
+    { name: '藍寶',   weight: 22, pay: [0.25, 0.5, 1, 1.5, 2.5, 5, 8,  12] },
+    { name: '翡翠',   weight: 18, pay: [0.3, 0.6, 1.2, 2,   3,  6,  10, 15] },
+    { name: '紫晶',   weight: 14, pay: [0.4, 0.8, 1.5, 2.5, 4,  8,  15, 20] },
+    { name: '貓頭鷹', weight: 10, pay: [0.5, 1,   2,   3,   5,  10, 20, 30] },
+    { name: '金虎',   weight: 8,  pay: [0.6, 1.2, 2.5, 4,   6,  12, 25, 40] },
+    { name: '赤龍',   weight: 6,  pay: [0.8, 1.5, 3,   5,   8,  15, 30, 50] },
+    { name: '九尾狐', weight: 4,  pay: [1,   2,   4,   6,   10, 20, 40, 80] },
   ];
   const SYM_COUNT = SYMBOLS.length;
   const WILD = SYM_COUNT, BONUS = SYM_COUNT + 1; // 特殊符號排在一般符號之後
@@ -27,9 +27,8 @@
   /* ---------- 可調參數（sim.js 可用 JSON 覆寫任一欄位） ---------- */
   const DEFAULT = {
     weights: SYMBOLS.map(s => s.weight), // 一般符號權重（預設取自 SYMBOLS）
-    wildW: 4.0,                 // 初始盤面 Wild 權重
+    wildW: 4.28,                // 初始盤面 Wild 權重（用來把 RTP 校正到 96%）
     bonusW: 1.6,                // 初始盤面（主遊戲）Bonus 權重
-    payScale: 2.16,             // 全域賠付縮放，用 Node 模擬校正到目標 RTP
     maxMult: 1024,              // 連鎖倍率上限
     cap: 50000,                 // 單回合最高贏分（投注倍數）
     blessP: 1 / 50,             // 狐仙祝福：回合開始時提升倍率的機率
@@ -39,14 +38,25 @@
   };
 
   /* ---------- 亂數 ---------- */
-  function makeRng(seed) { // mulberry32，可重現，供模擬用
-    let a = seed >>> 0;
+  // 模擬用、可重現的亂數：xoshiro128**（週期 2^128−1）。
+  // 種子先經 splitmix32 展開成 128 位元狀態，不同種子的序列彼此獨立、不會重疊。
+  // （舊版用 mulberry32：所有種子共用同一個 2^32 循環，大量模擬時不同種子會用到同一段亂數。）
+  function makeRng(seed) {
+    let x = seed >>> 0;
+    const splitmix32 = () => {
+      x = (x + 0x9E3779B9) >>> 0;
+      let z = x;
+      z = Math.imul(z ^ (z >>> 16), 0x85EBCA6B);
+      z = Math.imul(z ^ (z >>> 13), 0xC2B2AE35);
+      return (z ^ (z >>> 16)) >>> 0;
+    };
+    let a = splitmix32(), b = splitmix32(), c = splitmix32(), d = splitmix32();
+    const rotl = (v, k) => (v << k) | (v >>> (32 - k));
     return function () {
-      a = (a + 0x6D2B79F5) >>> 0;
-      let t = a;
-      t = Math.imul(t ^ (t >>> 15), t | 1);
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      const r = Math.imul(rotl(Math.imul(b, 5), 7), 9) >>> 0;
+      const t = b << 9;
+      c ^= a; d ^= b; b ^= c; a ^= d; c ^= t; d = rotl(d, 11);
+      return r / 4294967296;
     };
   }
   function cryptoRng() { // 實際遊玩用
@@ -88,7 +98,7 @@
   }
 
   function payFor(sym, size, cfg) {
-    return SYMBOLS[sym].pay[Math.min(size, PAY_MAX) - PAY_MIN] * cfg.payScale;
+    return SYMBOLS[sym].pay[Math.min(size, PAY_MAX) - PAY_MIN];
   }
 
   function freeSpinsFor(bonusCount, cfg) {

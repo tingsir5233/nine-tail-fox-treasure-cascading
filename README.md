@@ -14,4 +14,4 @@
 | `sim.js` | 命令列 RTP 模擬：`node sim.js <局數> <種子> '<設定JSON>'`，例：`node sim.js 500000 2026 '{}'` |
 | `遊戲規格書.md` | 完整規則、數學模型、模擬結果、維護指南 |
 
-QA 備註：種子只影響模擬抽樣（mulberry32），RTP 由 engine.js 的權重與賠付表決定。
+QA 備註：種子只影響模擬抽樣（xoshiro128**），RTP 由 engine.js 的權重與賠付表決定。

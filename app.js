@@ -411,7 +411,7 @@
     for (let id = E.SYMBOLS.length - 1; id >= 0; id--) {
       const v = SYMBOL_VIEW[id], sym = E.SYMBOLS[id];
       h += `<tr><td><span class="symi${v.emoji ? ' emo' : ''}">${symHtml(id)}</span>${sym.name}</td>`;
-      h += sym.pay.map(p => `<td>${(p * CFG.payScale).toFixed(2)}</td>`).join('') + '</tr>';
+      h += sym.pay.map(p => `<td>${fmt(p)}</td>`).join('') + '</tr>';
     }
     $('payTbl').innerHTML = h;
   })();
