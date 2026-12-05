@@ -2,7 +2,7 @@
 
 原創 5×5 連鎖消除 Slot 示範（虛擬點數，無真實金錢）。純 HTML / CSS / JavaScript，無框架、無建置步驟。
 
-- 線上玩：https://tingsir5233.github.io/nine-tail-fox-treasure-demo/
+- 線上玩：https://tingsir5233.github.io/nine-tail-fox-treasure-cascading/
 - 本機：雙擊 `index.html` 用瀏覽器開啟即可
 
 | 檔案 | 用途 |
