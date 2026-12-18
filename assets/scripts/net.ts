@@ -40,6 +40,9 @@ export class GameApi {
     return r.player;
   }
   spin(game: string, bet: number): Promise<SpinResult> { return this.request('POST', '/api/spin', { game, bet }, 15000); }
+  config(): Promise<{ games: { id: string; enabled: boolean; message: string; minBet: number; maxBet: number }[] }> {
+    return this.request('GET', '/api/config', undefined, 4000);
+  }
   reset(): Promise<{ balance: number }> { return this.request('POST', '/api/reset', undefined, 8000); }
 
   private request(method: string, path: string, body?: any, timeoutMs = 8000): Promise<any> {

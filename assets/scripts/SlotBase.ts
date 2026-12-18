@@ -139,6 +139,8 @@ export class SlotBase extends Component {
   api = new GameApi();
   online = false;                 // true：伺服器模式（結果與餘額由後台決定）；false：離線示範
   private localBal = START_BALANCE; // 離線示範用的本機點數（伺服器模式下不動它）
+  private betLo = 0;                // 後台允許的投注範圍（BETS 的索引）
+  private betHi = BETS.length - 1;
   au = new SynthAudio();
   portrait = false;
 
@@ -247,8 +249,28 @@ export class SlotBase extends Component {
       this.online = false;
       S.bal = this.localBal;
     }
+    const closed = this.online ? await this.loadGameConfig() : '';
     S.busy = false; this.ui();
     if (!this.online) this.banner('離線示範模式', '連不到伺服器，點數只存在本機', 1800);
+    else if (closed) this.banner('遊戲維護中', closed, 2400);
+  }
+
+  /** 讀後台的遊戲設定：套用投注範圍；遊戲關閉時回傳維護訊息 */
+  private async loadGameConfig(): Promise<string> {
+    try {
+      const cfg = await this.api.config();
+      const g = (cfg.games || []).find((x: any) => x.id === this.def.gameId);
+      if (!g) return '';
+      let lo = BETS.findIndex(b => b >= g.minBet), hi = -1;
+      for (let i = 0; i < BETS.length; i++) if (BETS[i] <= g.maxBet) hi = i;
+      if (lo >= 0 && hi >= lo) {
+        this.betLo = lo; this.betHi = hi;
+        this.S.bi = Math.min(hi, Math.max(lo, this.S.bi));
+      }
+      return g.enabled ? '' : (g.message || '遊戲維護中，請稍後再來');
+    } catch (e) {
+      return ''; // 讀不到設定就用預設範圍，真正的限制仍由伺服器把關
+    }
   }
 
   /** 伺服器拒絕或連線失敗：同步餘額並提示 */
@@ -259,8 +281,10 @@ export class SlotBase extends Component {
     if (err && err.status === 0) {
       try { this.S.bal = (await this.api.session()).balance; } catch (e2) { /* 仍連不上 */ }
     }
+    if (err && err.code === 'bet_limit') await this.loadGameConfig(); // 後台改了投注範圍
     this.ui();
-    await this.banner('無法完成這一局', (err && err.message) || '連線錯誤', 1800);
+    const title = err && err.code === 'game_disabled' ? '遊戲維護中' : '無法完成這一局';
+    await this.banner(title, (err && err.message) || '連線錯誤', 1800);
   }
 
   private async resetBalance() {
@@ -330,8 +354,8 @@ export class SlotBase extends Component {
     this.winLabel = pill(27, '贏分');
     const st = mk('stepper', this.bar, 170, 48, 238, 0);
     rr(gfx(st), 0, 0, 170, 48, 24, C.panel, C.line, 1);
-    this.betMinus = new Btn(st, 36, 36, -60, 0, P.round, '−', 20, () => { if (this.S.bi > 0) { this.S.bi--; this.save(); this.ui(); } });
-    this.betPlus = new Btn(st, 36, 36, 60, 0, P.round, '+', 20, () => { if (this.S.bi < BETS.length - 1) { this.S.bi++; this.save(); this.ui(); } });
+    this.betMinus = new Btn(st, 36, 36, -60, 0, P.round, '−', 20, () => { if (this.S.bi > this.betLo) { this.S.bi--; this.save(); this.ui(); } });
+    this.betPlus = new Btn(st, 36, 36, 60, 0, P.round, '+', 20, () => { if (this.S.bi < this.betHi) { this.S.bi++; this.save(); this.ui(); } });
     this.betLabel = text(st, '10', 20, C.gold, 0, 0, { bold: true });
 
     // 自動旋轉選單（點選單外的地方會關閉）
@@ -523,8 +547,8 @@ export class SlotBase extends Component {
     const S = this.S, b = this.bet();
     this.balLabel.string = fmt(S.bal);
     this.betLabel.string = fmt(b);
-    this.betMinus.disabled = S.busy || S.bi === 0;
-    this.betPlus.disabled = S.busy || S.bi === BETS.length - 1;
+    this.betMinus.disabled = S.busy || S.bi <= this.betLo;
+    this.betPlus.disabled = S.busy || S.bi >= this.betHi;
     this.spinBtn.disabled = S.busy || S.bal < b;
     const running = S.autoOn && !S.stop;
     this.autoBtn.on = running;
