@@ -1,0 +1,8 @@
+# Cocos Creator 產生的檔案
+library/
+temp/
+local/
+build/
+profiles/
+node_modules/
+.DS_Store

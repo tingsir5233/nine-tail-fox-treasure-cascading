@@ -257,5 +257,6 @@
     makeRng, cryptoRng, playRound, payFor, freeSpinsFor, findClusters,
     createStats, addStats, summarize,
   };
-  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.SlotEngine = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (root) root.SlotEngine = api; // 網頁、Cocos 插件腳本（含原生平台）都從 globalThis.SlotEngine 取用
 })(typeof globalThis !== 'undefined' ? globalThis : this);
