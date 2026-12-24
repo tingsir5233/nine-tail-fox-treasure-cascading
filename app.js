@@ -242,7 +242,7 @@
     if (!ctx.chains) return;
     const tag = document.createElement('div');
     tag.id = 'wintag'; tag.className = 'wintag'; tag.setAttribute('role', 'status');
-    tag.textContent = `${ctx.fs ? `免費 ${ctx.fs} 轉・` : ''}連鎖 ${ctx.chains} 次${ctx.top > 1 ? `・最高 ×${ctx.top}` : ''} +${fmt(round2(ctx.shown * B))}`;
+    tag.textContent = `${ctx.fs ? `免費 ${ctx.fs[1]} 轉・` : ''}連鎖 ${ctx.chains} 次${ctx.top > 1 ? `・最高 ×${ctx.top}` : ''} +${fmt(round2(ctx.shown * B))}`;
     tagHost().appendChild(tag);
   }
   function fsTxt(ctx) {   // 免費旋轉進度：第幾轉 / 共幾轉・本局累計贏分
@@ -265,7 +265,6 @@
       $('fsbar').classList.add('on');
     },
     async freeSpin(st, ctx) {
-      ctx.fs = st.index;
       ctx.fs = [st.index, st.total]; fsTxt(ctx);
       setMult(st.mult);
       renderGrid(st.grid, DROP_ALL, -1);
@@ -356,12 +355,13 @@
     S.autoOn = true; S.stop = false; ui();
     const start = S.bal, loss = +$('apLoss').value, big = +$('apWin').value, onFs = $('apFs').checked;
     while (S.auto > 0 && S.bal >= bet() && !S.stop && canPlay()) {
+      // 停損：再轉一局就可能輸超過設定時先停，保證不會超過
+      if (loss && start - S.bal + bet() > loss * bet()) { netNotice(`自動旋轉已停止：已輸 ${fmt(round2(start - S.bal))}，再轉一局會超過停損 ${fmt(loss * bet())}`, 'ok', 3500); break; }
       S.auto--; ui();
       await play();
       if (S.leave) break;
-      // 自動旋轉停止條件：停損、單次贏分上限、中免費旋轉
-      const why = loss && start - S.bal >= loss * bet() ? `已輸 ${fmt(round2(start - S.bal))}，達到停損`
-        : big && S.lastWin >= big * bet() ? `單次贏 ${fmt(S.lastWin)}，超過設定`
+      // 自動旋轉停止條件：單次贏分上限、中免費旋轉
+      const why = big && S.lastWin >= big * bet() ? `單次贏 ${fmt(S.lastWin)}，超過設定`
         : onFs && S.lastFree ? '這局中了免費旋轉' : '';
       if (why) { netNotice(`自動旋轉已停止：${why}`, 'ok', 3500); break; }
       await sleep(350);
