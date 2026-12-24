@@ -19,10 +19,7 @@
   // 符號外觀，索引對應 engine.js 的符號 id：svg 指向 index.html 裡的 <symbol>，emoji 用漸層底色
   const SYMBOL_VIEW = {
     0: { svg: 's0' }, 1: { svg: 's1' }, 2: { svg: 's2' }, 3: { svg: 's3' },
-    4: { emoji: '🦉', c1: '#3d5a80', c2: '#1b2a49' },
-    5: { emoji: '🐯', c1: '#e08a2b', c2: '#8a3d0a' },
-    6: { emoji: '🐲', c1: '#c0392b', c2: '#5c0f1a' },
-    7: { emoji: '🦊', c1: '#f08a3c', c2: '#8a2f0d' },
+    4: { svg: 's4' }, 5: { svg: 's5' }, 6: { svg: 's6' }, 7: { svg: 's7' }, // 高賠符號：金框圓章（index.html 的 <symbol>）
     [WILD]: { svg: 'sW' },
     [BONUS]: { svg: 'sB' },
   };
@@ -118,6 +115,7 @@
     $('betMinus').disabled = S.busy || S.bi === 0;
     $('betPlus').disabled = S.busy || S.bi === BETS.length - 1;
     $('spin').disabled = S.busy || S.bal < bet();
+    $('spin').classList.toggle('busy', S.busy);
     const ab = $('autoBtn'), running = S.autoOn && !S.stop;
     const left = S.auto === Infinity ? '∞' : S.auto + (S.busy ? 1 : 0);
     ab.classList.toggle('on', running);
@@ -132,12 +130,40 @@
     $('histEmpty').style.display = S.hist.length ? 'none' : 'block';
   }
 
-  function banner(html, ms) {
-    const b = $('banner');
-    b.innerHTML = html;
+  // 橫幅：標題（<small> 前）套金色字，<small> 是說明；big = 大獎樣式＋金幣
+  function banner(html, ms, big) {
+    const b = $('banner'), i = html.indexOf('<small>');
+    b.innerHTML = i < 0 ? `<span class="bt">${html}</span>` : `<span><span class="bt">${html.slice(0, i)}</span>${html.slice(i)}</span>`;
+    b.classList.toggle('big', !!big);
     b.classList.add('show');
-    return sleep(ms).then(() => b.classList.remove('show'));
+    if (big) coinBurst();
+    return sleep(ms).then(() => { b.classList.remove('show', 'big'); });
   }
+  function coinBurst() {
+    const box = $('coins');
+    box.innerHTML = Array.from({ length: 36 }, () =>
+      `<i style="left:${(Math.random() * 100).toFixed(1)}%;animation-duration:${(1.1 + Math.random() * 1.2).toFixed(2)}s;animation-delay:${(Math.random() * .5).toFixed(2)}s;transform:scale(${(.6 + Math.random() * .7).toFixed(2)})"></i>`).join('');
+    setTimeout(() => { box.innerHTML = ''; }, 2600);
+  }
+
+  /* 贏分顯示：播放中逐步跑分，回合結束一定以 fmt(最終贏分) 收尾 */
+  let winAnim = 0, winShown = 0;
+  function showWin(v, animate) {
+    const el = $('roundWin'), box = $('winBox');
+    cancelAnimationFrame(winAnim);
+    const from = winShown; winShown = v;
+    box.classList.toggle('hot', v > 0);
+    if (!animate || v <= from || S.turbo) { el.textContent = fmt(v); return; }
+    const t0 = performance.now(), dur = Math.min(900, 300 + (v - from) * 4);
+    const tick = now => {
+      const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3);
+      el.textContent = fmt(k < 1 ? round2(from + (v - from) * e) : v);
+      if (k < 1) winAnim = requestAnimationFrame(tick);
+    };
+    winAnim = requestAnimationFrame(tick);
+  }
+  function resetWin() { cancelAnimationFrame(winAnim); winShown = 0; $('roundWin').textContent = '0'; $('winBox').classList.remove('hot'); }
+  function flashBal() { const b = $('balBox'); b.classList.remove('up'); void b.offsetWidth; b.classList.add('up'); }
 
   function floatText(idx, txt) {
     const b = $('board'), r = cells[idx].getBoundingClientRect(), br = b.getBoundingClientRect();
@@ -174,6 +200,7 @@
       await sleep(450);
     },
     async win(st, ctx) {
+      $('board').closest('.scene').classList.add('winning');
       setMult(st.mult);
       st.clusters.forEach(cl => {
         cl.cells.forEach(i => cells[i].classList.add('win'));
@@ -181,7 +208,7 @@
       });
       sfx('win', Math.min(4, 1 + Math.floor(Math.log2(st.mult))));
       ctx.shown += st.stepWin;
-      $('roundWin').textContent = fmt(round2(ctx.shown * ctx.bet));
+      showWin(round2(ctx.shown * ctx.bet), true);
       await sleep(650);
       st.removed.forEach(i => { cells[i].classList.remove('win'); cells[i].classList.add('pop'); });
       sfx('pop');
@@ -202,7 +229,7 @@
     const round = E.playRound(S.rng, CFG, true);
     const ctx = { bet: B, shown: 0 };
     actx(); sfx('spin');
-    $('roundWin').textContent = '0';
+    resetWin();
     $('fsbar').classList.remove('on');
     for (const st of round.steps) await STEP_PLAYERS[st.type](st, ctx);
 
@@ -216,13 +243,16 @@
     S.hist.unshift({ t: new Date().toLocaleTimeString('zh-TW', { hour12: false }), bet: B, win, note: note.join('、') || '—' });
     S.hist.length = Math.min(S.hist.length, HIST_MAX);
     renderHist();
-    $('roundWin').textContent = fmt(win);
+    showWin(win, false);
+    if (win > 0) flashBal();
     $('fsbar').classList.remove('on');
     setMult(1);
     if (win >= B * BIG_WIN) {
       sfx('big');
-      await banner(`${win >= B * MEGA_WIN ? '超級大獎' : '大獎'}<small>+${fmt(win)}（${(win / B).toFixed(1)}×）</small>`, 1600);
+      await banner(`${win >= B * MEGA_WIN ? '超級大獎' : '大獎'}<small>+${fmt(win)}（${(win / B).toFixed(1)}×）</small>`, 1900, true);
     }
+    $('board').closest('.scene').classList.remove('winning');
+    document.querySelectorAll('#board .float').forEach(f => f.remove()); // 回合結束時清掉還在淡出的分數
     S.busy = false; ui();
     if (S.leave && !S.autoOn) goHome();
   }
@@ -384,7 +414,7 @@
   $('mVol').oninput = function () { AU.mv = this.value / 100; saveAU(); actx(); applyVol(); if (AU.music) startMusic(); };
   $('sVol').oninput = function () { AU.sv = this.value / 100; saveAU(); actx(); applyVol(); };
   $('sVol').onchange = () => sfx('win', 2);
-  $('resetBal').onclick = () => { if (!S.busy) { S.bal = START_BALANCE; save(); ui(); } };
+  $('resetBal').onclick = () => { if (!S.busy) { S.bal = START_BALANCE; save(); ui(); flashBal(); } };
   document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('.modal').classList.remove('show'); });
   [mSet, mLeave].forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.remove('show'); }));
 
