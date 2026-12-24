@@ -1,0 +1,32 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 語法檢查
+        run: for f in app.js ws-config.js sim.js assets/scripts/engine.js assets/scripts/foxws.js; do node --check "$f"; done
+      - name: 安裝測試工具
+        working-directory: tests
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: 連線用戶端協定測試（握手、竄改、重放、斷線重送）與數學健檢
+        working-directory: tests
+        run: npm test
+      - name: 介面煙霧測試（桌機、手機直式／橫式、平板、小手機）
+        working-directory: tests
+        run: npm run ui
+      - name: 失敗截圖
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens
+          path: tests/screens

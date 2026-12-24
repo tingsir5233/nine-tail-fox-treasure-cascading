@@ -18,21 +18,52 @@
 | `assets/scripts/art.ts` | 三款共用：符號、背景、九尾狐的向量繪圖 |
 | `assets/scripts/audio.ts` | 三款共用：WebAudio 即時合成音效與音樂（原生平台無 WebAudio 時靜音） |
 | `assets/scripts/ui.ts` | 三款共用：建節點、文字、按鈕、滑桿、捲動區等小工具 |
-| `assets/scripts/net.ts` | 三款共用：連線後台 API（取得帳號、旋轉、重設餘額） |
+| `assets/scripts/net.ts` | 三款共用：連線伺服器（WebSocket 閘道，加密協定 FOXWS1）：取得帳號、旋轉、重設餘額；斷線重送不重複扣款 |
+| `assets/scripts/foxws.js` | 加密 WebSocket 客戶端（插件腳本，掛到 `globalThis.FoxWSClient`），網頁版也共用；正本在後台 repo 的 `gateway/client/foxws.js` |
 | `assets/scenes/main.scene` | 起始場景：只有一個掛 `Main` 的節點，Canvas 與攝影機由程式建立 |
 
 ## 伺服器模式（後台）
 
-Cocos 版預設連 [九尾狐寶藏後台](https://github.com/tingsir5233/nine-tail-fox-treasure-backend)（PHP + MySQL，網址 `http://127.0.0.1:8080`）：每局結果、扣款派彩與餘額都由伺服器決定，並記錄在後台可查。
+連線、驗證、投注全部走[九尾狐寶藏後台](https://github.com/tingsir5233/nine-tail-fox-treasure-backend)的 **WebSocket 閘道**（WSS＋FOXWS1 加密：ECDH＋簽章握手、AES-256-GCM、序號防重放），每局結果、扣款派彩與餘額都由伺服器決定；素材（HTML／JS）仍走一般 HTTP。
 
-- 網址加 `?api=https://你的後台` 改連其他後台（會記住）；`?api=` 留空則固定離線。
-- 連不到後台時自動改為「離線示範模式」：用本機 engine.js 與本機點數，不會寫進後台。
-- 設定 → 餘額 下方的說明會顯示目前是哪一種模式。
+- 每注帶唯一 `betId`：旋轉中斷線或重整，重連後以同一個 betId 重送，伺服器只扣一次款，並補回那一局的結果。
+- Cocos 版：網頁版預設連同一個網址的 `/ws`；網址加 `?ws=wss://你的閘道/ws` 改連其他閘道（會記住），`?ws=` 留空則固定離線；正式上線時把閘道公鑰填進 `net.ts` 的 `SERVER_KEY`。
+- 網頁版：`ws-config.js` 填 `url`（閘道 wss 網址）與 `serverKey`（閘道公鑰）就進入伺服器模式；留空是離線示範模式。開發時可在網址加 `?ws=ws://127.0.0.1:8090/ws`。
+- 連不到伺服器時：網頁版會停用旋轉並自動重連；Cocos 版改為「離線示範模式」（本機 engine.js 與本機點數，不會寫進後台）。
+- 原生平台（iOS／Android）需要 WebCrypto，Cocos 原生版目前沒有內建，會留在離線示範模式（要上架原生版需加 WebCrypto 外掛）。
 
-## 舊網頁版
+## 網頁版
 
 - 線上玩：https://tingsir5233.github.io/nine-tail-fox-treasure-cascading/
-- 本機：雙擊 `index.html`（`index.html` / `style.css` / `app.js`），與 Cocos 版共用 `assets/scripts/engine.js`
+- 本機：雙擊 `index.html`（`index.html` / `style.css` / `app.js` / `ws-config.js`），與 Cocos 版共用 `assets/scripts/engine.js`、`assets/scripts/foxws.js`
+- 介面：上方標題列、中間「倍率石板｜盤面｜九尾狐」、下方操作台（餘額／投注／贏分／旋轉）；手機直式改單欄、手機橫式改成「資訊｜盤面｜操作」三欄，盤面以高度放到最大。所有元素 id 與舊版相同。
+- 體驗（對照 Wolf Gold、Big Bass、Mahjong Ways 2、Buffalo、Gates of Olympus、Sweet Bonanza 的共通做法）：
+  - 中獎說明結算後留在盤面，下一次旋轉才清掉；Line 逐條輪播「第幾線・符號・幾連・贏分」，Way 輪播「符號・幾軸・幾路・倍率・贏分」，Cascading 留「連鎖次數・最高倍率・贏分」
+  - 大獎分三級（50／200／500 倍投注）在橫幅內逐步跳分；免費旋轉進度條顯示累計贏分，結束時有總結
+  - 已出現 2 個 BONUS 時，後面的軸放慢並發光（Line、Way）
+  - 贏回不到投注時照實顯示金額，但不放慶祝音效和發光
+  - 播放中點盤面或按空白鍵：本局剩下的動畫加速（結果早已決定）
+  - 自動旋轉可設停損、單次贏分上限、中免費旋轉時停止；點投注金額可一次選好投注
+  - 賠付表直接顯示目前投注下的金額；操作區最下面顯示時間、已玩多久、本次輸贏；餘額不足時提示
+  - 離線示範模式：歷史紀錄跟著存檔；播放中重整，下次開啟補發那局贏分並補記紀錄
+  - 上架英國等禁止快速旋轉的市場時，需關掉快速模式與加速功能
+
+## 文件
+
+| 文件 | 內容 |
+| --- | --- |
+| [`產品規格書.md`](產品規格書.md) | PM 產品規格：目標、玩法、數學指標、介面與體驗、連線模式、驗收標準、上線條件 |
+| [`遊戲規格書.md`](遊戲規格書.md) | 數學與實作細節：機率表、可調參數、模擬結果、維護指南 |
+| [`docs/ui/BENCHMARK.md`](docs/ui/BENCHMARK.md) | 對照市面熱門作的 22 項體驗清單 |
+
+## 測試
+
+| 指令（在 `tests/`） | 內容 |
+| --- | --- |
+| `npm test` | 加密客戶端協定測試（伺服器身分、竄改、重放、斷線重送）＋數學健檢（固定種子可重現、RTP 約 96%） |
+| `npm run ui` | 介面煙霧測試：桌機、手機直式／橫式、平板、小手機各開一次，檢查沒有錯誤、元件都在畫面內不重疊、旋轉扣注與派彩正確、播放中重整會補發贏分 |
+
+GitHub Actions（`.github/workflows/ci.yml`）每次 push 會跑這兩項。
 
 ## 工具
 

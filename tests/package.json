@@ -1,0 +1,10 @@
+{
+  "name": "nine-tail-fox-tests",
+  "private": true,
+  "description": "網頁版連線用戶端與介面的自動測試（CI 用；不影響 Cocos 專案）",
+  "scripts": {
+    "test": "node --test foxws.test.js engine.test.js",
+    "ui": "node ui-smoke.mjs"
+  },
+  "devDependencies": { "ws": "^8.18.0", "playwright": "^1.49.0" }
+}
