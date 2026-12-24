@@ -6,3 +6,5 @@ build/
 profiles/
 node_modules/
 .DS_Store
+# 介面測試失敗截圖
+tests/screens/

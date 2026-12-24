@@ -14,6 +14,11 @@
   const HIST_MAX = 20;            // 歷史紀錄保留局數
   const BIG_WIN = 50, MEGA_WIN = 200; // 大獎 / 超級大獎門檻（投注倍數）
   const TURBO_SPEED = 0.3;        // 快速模式下等待時間倍率
+  // 連線設定：ws-config.js（正式上線）或網址 ?ws=（開發）；兩者都沒有＝離線示範模式
+  const GAME = document.querySelector('.scene').dataset.game;
+  const NETCFG = Object.assign({ url: '', serverKey: '' }, window.FOX_WS || {});
+  { const m = /[?&]ws=([^&]*)/.exec(location.search); if (m) NETCFG.url = decodeURIComponent(m[1]); }
+  const ONLINE = !!NETCFG.url && !!window.FoxWSClient;
   const STORE_KEY = { game: 'foxslot', audio: 'foxaudio' };
 
   // 符號外觀，索引對應 engine.js 的符號 id：svg 指向 index.html 裡的 <symbol>，emoji 用漸層底色
@@ -34,17 +39,21 @@
     stop: false,      // 要求停止自動旋轉
     leave: false,     // 這局結束後離開
     turbo: false, hist: [], rng: E.cryptoRng(),
+    net: 'off',       // 連線模式：connecting / ready / down
+    gameOff: false,   // 後台關閉這款遊戲
   };
 
   function load(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
   function store(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { /* 無痕模式等情況忽略 */ } }
 
+  if (ONLINE) STORE_KEY.game += '-online';
   const saved = load(STORE_KEY.game);
-  if (saved && typeof saved.bal === 'number') {
+  if (ONLINE && saved) S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
+  else if (saved && typeof saved.bal === 'number') {
     S.bal = saved.bal;
     S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
   }
-  function save() { store(STORE_KEY.game, { bal: S.bal, bi: S.bi }); }
+  function save() { store(STORE_KEY.game, ONLINE ? { bi: S.bi } : { bal: S.bal, bi: S.bi }); }
 
   const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0 });
   const round2 = n => Math.round(n * 100) / 100;
@@ -114,13 +123,13 @@
     $('betTxt').textContent = fmt(bet());
     $('betMinus').disabled = S.busy || S.bi === 0;
     $('betPlus').disabled = S.busy || S.bi === BETS.length - 1;
-    $('spin').disabled = S.busy || S.bal < bet();
+    $('spin').disabled = S.busy || S.bal < bet() || !canPlay();
     $('spin').classList.toggle('busy', S.busy);
     const ab = $('autoBtn'), running = S.autoOn && !S.stop;
     const left = S.auto === Infinity ? '∞' : S.auto + (S.busy ? 1 : 0);
     ab.classList.toggle('on', running);
     ab.innerHTML = 'Auto' + (running ? `<small>${left}</small>` : '');
-    ab.disabled = S.autoOn ? false : (S.busy || S.bal < bet());
+    ab.disabled = S.autoOn ? false : (S.busy || S.bal < bet() || !canPlay());
     $('turbo').classList.toggle('on', S.turbo);
   }
 
@@ -220,21 +229,27 @@
   };
 
   async function play() {
-    if (S.busy || S.bal < bet()) return;
+    if (S.busy || S.bal < bet() || !canPlay()) return;
     S.busy = true;
     const B = bet();
     S.bal = round2(S.bal - B);
     save(); ui();
+    let res = null;
+    if (ONLINE) {
+      actx();
+      res = await onlineSpin(B);   // 伺服器決定結果與餘額
+      if (!res) { S.busy = false; ui(); return; }
+    }
 
-    const round = E.playRound(S.rng, CFG, true);
+    const round = res ? res.round : E.playRound(S.rng, CFG, true);
     const ctx = { bet: B, shown: 0 };
     actx(); sfx('spin');
     resetWin();
     $('fsbar').classList.remove('on');
     for (const st of round.steps) await STEP_PLAYERS[st.type](st, ctx);
 
-    const win = round2(round.win * B);
-    S.bal = round2(S.bal + win);
+    const win = res ? res.win : round2(round.win * B);
+    S.bal = res ? res.balance : round2(S.bal + win);
     save();
     const note = [];
     if (round.blessed) note.push('狐仙祝福');
@@ -259,7 +274,7 @@
 
   async function autoLoop() {
     S.autoOn = true; S.stop = false; ui();
-    while (S.auto > 0 && S.bal >= bet() && !S.stop) {
+    while (S.auto > 0 && S.bal >= bet() && !S.stop && canPlay()) {
       S.auto--; ui();
       await play();
       if (S.leave) break;
@@ -267,6 +282,131 @@
     }
     S.auto = 0; S.stop = false; S.autoOn = false; ui();
     if (S.leave) goHome();
+  }
+
+  /* ================= 伺服器連線（WebSocket 閘道） =================
+   * 有設定 ws-config.js 的 url（或網址帶 ?ws=）就進入連線模式：餘額、每局結果、投注範圍全部以伺服器為準，
+   * 前端只負責播放。每注帶唯一 betId；斷線或重整時以同一個 betId 重送，伺服器只扣一次款。 */
+  function netNotice(text, kind, ms) {
+    const el = $('net');
+    clearTimeout(netNotice.t);
+    if (!text) { el.className = 'net'; el.textContent = ''; return; }
+    el.textContent = text;
+    el.className = 'net show' + (kind === 'ok' ? ' ok' : '');
+    if (ms) netNotice.t = setTimeout(() => netNotice(null), ms);
+  }
+  function canPlay() { return !ONLINE || (S.net === 'ready' && !S.gameOff); }
+  const PEND_KEY = 'foxslot-pending-' + GAME;
+  const TOKEN_KEY = 'foxslot-token';
+  let net = null;
+
+  async function serverKeyFor(url) {
+    if (NETCFG.serverKey) return NETCFG.serverKey;
+    // 開發用：向同一台閘道取公鑰（正式環境應在 ws-config.js 釘選）
+    const http = url.replace(/^ws/, 'http').replace(/\/ws\/?$/, '/ws-key');
+    return (await (await fetch(http)).json()).spki;
+  }
+
+  async function goOnline() {
+    S.net = 'connecting'; ui();
+    netNotice('連線中…');
+    const { FoxWS } = window.FoxWSClient;
+    net = new FoxWS({
+      url: NETCFG.url, serverKey: await serverKeyFor(NETCFG.url).catch(() => ''), token: localStorage.getItem(TOKEN_KEY),
+      onToken: t => { try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 無痕模式 */ } },
+      onState: (st, info) => {
+        if (st === 'ready') {
+          S.net = 'ready';
+          if (info.player && !S.busy) S.bal = info.player.balance;
+          netNotice('已連線', 'ok', 1200);
+        } else if (st === 'closed') {
+          S.net = 'down';
+          netNotice(!info.willRetry ? '已離線' : S.busy ? '連線中斷，重新連線中…這局以伺服器結果為準，不會重複扣款' : '連線中斷，重新連線中…');
+        } else if (st === 'connecting' && S.net !== 'ready') {
+          S.net = 'connecting';
+        }
+        ui();
+      },
+    });
+    try {
+      await net.connect();
+    } catch (e) {
+      if (e.code === 'unauthorized' || e.code === 'frozen') {
+        try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ }
+        netNotice(e.code === 'frozen' ? e.message : '登入已失效，請重新整理頁面');
+      } else if (['network', 'timeout', 'closed', 'protocol'].includes(e.code)) netNotice('無法連線到伺服器，正在重試…');
+      else netNotice(e.message + '（稍後自動重試）');      // 伺服器明確拒絕，例如建立訪客太頻繁、伺服器身分驗證失敗
+      S.net = 'down'; ui();
+      if (e.code !== 'unauthorized' && e.code !== 'frozen') setTimeout(goOnline, ['network', 'timeout', 'closed'].includes(e.code) ? 3000 : 30000);
+      return;
+    }
+    await syncConfig();
+    await syncHistory();
+    await resumePending();
+    ui();
+  }
+
+  /** 遊戲開關、維護訊息、允許的投注（後台「遊戲列表開關」即時套用） */
+  async function syncConfig() {
+    try {
+      const cfg = await net.request('config', {});
+      const g = (cfg.games || []).find(x => x.id === GAME);
+      if (!g) return;
+      S.gameOff = !g.enabled;
+      if (S.gameOff) netNotice(g.message || '遊戲維護中，請稍後再來');
+      if (Array.isArray(g.bets) && g.bets.length) {
+        const cur = bet();
+        BETS.splice(0, BETS.length, ...g.bets);
+        const i = BETS.indexOf(cur);   // 目前投注不在允許範圍：改成不超過它的最大允許值，沒有就用最小值
+        S.bi = i >= 0 ? i : Math.max(0, BETS.reduce((k, b, j) => (b <= cur ? j : k), -1));
+      }
+    } catch (e) { /* 設定讀不到時沿用預設 */ }
+  }
+
+  async function syncHistory() {
+    try {
+      const h = await net.request('history', { game: GAME, limit: HIST_MAX });
+      S.hist = h.rounds.map(r => ({ t: String(r.time).slice(11, 19), bet: r.bet, win: r.win,
+        note: [r.freeSpins ? `免費旋轉 ${r.freeSpins} 次` : '', r.capped ? `達上限 ${fmt(CFG.cap)}×` : ''].filter(Boolean).join('、') || '—' }));
+      renderHist();
+    } catch (e) { /* 歷史讀不到不影響遊戲 */ }
+  }
+
+  /** 上次重整／關頁時還沒收到結果的那一注：用同一個 betId 向伺服器要結果（已結算就回同一局，不會重複扣款） */
+  async function resumePending() {
+    let p = null;
+    try { p = JSON.parse(localStorage.getItem(PEND_KEY) || 'null'); } catch (e) { /* ignore */ }
+    if (!p || !p.betId) return;
+    try {
+      const r = await net.request('spin', { game: GAME, bet: p.bet, betId: p.betId }, { resend: true });
+      localStorage.removeItem(PEND_KEY);
+      S.bal = r.balance;
+      await syncHistory();
+      netNotice(`上一局已結算：投注 ${fmt(p.bet)}，贏分 ${fmt(r.win)}`, 'ok', 4000);
+    } catch (e) {
+      if (e.code !== 'disconnected' && e.code !== 'timeout') localStorage.removeItem(PEND_KEY);
+    }
+  }
+
+  /** 連線模式的一注：回傳伺服器結果；失敗回 null（餘額還原成伺服器告知的數字） */
+  async function onlineSpin(B) {
+    const betId = window.FoxWSClient.newBetId();
+    try { localStorage.setItem(PEND_KEY, JSON.stringify({ betId, bet: B })); } catch (e) { /* ignore */ }
+    try {
+      const r = await net.request('spin', { game: GAME, bet: B, betId }, { resend: true });
+      localStorage.removeItem(PEND_KEY);
+      return r;
+    } catch (e) {
+      const keep = e.code === 'disconnected' || e.code === 'timeout';
+      if (!keep) localStorage.removeItem(PEND_KEY);
+      S.bal = typeof (e.data && e.data.balance) === 'number' ? e.data.balance : round2(S.bal + B);
+      if (e.code === 'game_disabled') S.gameOff = true;
+      if (e.code === 'bet_limit') await syncConfig();
+      if (e.code === 'unauthorized') { try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ } }
+      netNotice(keep ? '伺服器沒有回應，重新連線後會自動補回這局結果' : e.message, null, keep ? 0 : 3500);
+      S.stop = true; S.auto = 0;
+      return null;
+    }
   }
 
   /* ================= 主畫面按鈕 ================= */
@@ -280,14 +420,14 @@
   $('autoBtn').onclick = e => {
     e.stopPropagation();
     if (S.autoOn) { S.stop = true; S.auto = 0; ui(); return; }
-    if (S.busy || S.bal < bet()) return;
+    if (S.busy || S.bal < bet() || !canPlay()) return;
     autopop.classList.toggle('show');
   };
   autopop.addEventListener('click', e => {
     const n = e.target.dataset && e.target.dataset.n;
     if (n == null) return;
     autopop.classList.remove('show');
-    if (S.busy || S.autoOn || S.bal < bet()) return;
+    if (S.busy || S.autoOn || S.bal < bet() || !canPlay()) return;
     actx();
     S.auto = +n < 0 ? Infinity : +n;
     autoLoop();
@@ -414,7 +554,11 @@
   $('mVol').oninput = function () { AU.mv = this.value / 100; saveAU(); actx(); applyVol(); if (AU.music) startMusic(); };
   $('sVol').oninput = function () { AU.sv = this.value / 100; saveAU(); actx(); applyVol(); };
   $('sVol').onchange = () => sfx('win', 2);
-  $('resetBal').onclick = () => { if (!S.busy) { S.bal = START_BALANCE; save(); ui(); flashBal(); } };
+  $('resetBal').onclick = async () => {
+    if (S.busy) return;
+    if (!ONLINE) { S.bal = START_BALANCE; save(); ui(); flashBal(); return; }
+    try { S.bal = (await net.request('reset', {})).balance; ui(); flashBal(); } catch (e) { netNotice(e.message, null, 3000); }
+  };
   document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('.modal').classList.remove('show'); });
   [mSet, mLeave].forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.remove('show'); }));
 
@@ -471,4 +615,5 @@
 
   renderHist();
   ui();
+  if (ONLINE) goOnline();
 })();

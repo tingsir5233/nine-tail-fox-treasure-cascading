@@ -18,21 +18,34 @@
 | `assets/scripts/art.ts` | 三款共用：符號、背景、九尾狐的向量繪圖 |
 | `assets/scripts/audio.ts` | 三款共用：WebAudio 即時合成音效與音樂（原生平台無 WebAudio 時靜音） |
 | `assets/scripts/ui.ts` | 三款共用：建節點、文字、按鈕、滑桿、捲動區等小工具 |
-| `assets/scripts/net.ts` | 三款共用：連線後台 API（取得帳號、旋轉、重設餘額） |
+| `assets/scripts/net.ts` | 三款共用：連線伺服器（WebSocket 閘道，加密協定 FOXWS1）：取得帳號、旋轉、重設餘額；斷線重送不重複扣款 |
+| `assets/scripts/foxws.js` | 加密 WebSocket 客戶端（插件腳本，掛到 `globalThis.FoxWSClient`），網頁版也共用；正本在後台 repo 的 `gateway/client/foxws.js` |
 | `assets/scenes/main.scene` | 起始場景：只有一個掛 `Main` 的節點，Canvas 與攝影機由程式建立 |
 
 ## 伺服器模式（後台）
 
-Cocos 版預設連 [九尾狐寶藏後台](https://github.com/tingsir5233/nine-tail-fox-treasure-backend)（PHP + MySQL，網址 `http://127.0.0.1:8080`）：每局結果、扣款派彩與餘額都由伺服器決定，並記錄在後台可查。
+連線、驗證、投注全部走[九尾狐寶藏後台](https://github.com/tingsir5233/nine-tail-fox-treasure-backend)的 **WebSocket 閘道**（WSS＋FOXWS1 加密：ECDH＋簽章握手、AES-256-GCM、序號防重放），每局結果、扣款派彩與餘額都由伺服器決定；素材（HTML／JS）仍走一般 HTTP。
 
-- 網址加 `?api=https://你的後台` 改連其他後台（會記住）；`?api=` 留空則固定離線。
-- 連不到後台時自動改為「離線示範模式」：用本機 engine.js 與本機點數，不會寫進後台。
-- 設定 → 餘額 下方的說明會顯示目前是哪一種模式。
+- 每注帶唯一 `betId`：旋轉中斷線或重整，重連後以同一個 betId 重送，伺服器只扣一次款，並補回那一局的結果。
+- Cocos 版：網頁版預設連同一個網址的 `/ws`；網址加 `?ws=wss://你的閘道/ws` 改連其他閘道（會記住），`?ws=` 留空則固定離線；正式上線時把閘道公鑰填進 `net.ts` 的 `SERVER_KEY`。
+- 網頁版：`ws-config.js` 填 `url`（閘道 wss 網址）與 `serverKey`（閘道公鑰）就進入伺服器模式；留空是離線示範模式。開發時可在網址加 `?ws=ws://127.0.0.1:8090/ws`。
+- 連不到伺服器時：網頁版會停用旋轉並自動重連；Cocos 版改為「離線示範模式」（本機 engine.js 與本機點數，不會寫進後台）。
+- 原生平台（iOS／Android）需要 WebCrypto，Cocos 原生版目前沒有內建，會留在離線示範模式（要上架原生版需加 WebCrypto 外掛）。
 
-## 舊網頁版
+## 網頁版
 
 - 線上玩：https://tingsir5233.github.io/nine-tail-fox-treasure-cascading/
-- 本機：雙擊 `index.html`（`index.html` / `style.css` / `app.js`），與 Cocos 版共用 `assets/scripts/engine.js`
+- 本機：雙擊 `index.html`（`index.html` / `style.css` / `app.js` / `ws-config.js`），與 Cocos 版共用 `assets/scripts/engine.js`、`assets/scripts/foxws.js`
+- 介面：上方標題列、中間「倍率石板｜盤面｜九尾狐」、下方操作台（餘額／投注／贏分／旋轉）；手機直式改單欄、手機橫式改成「資訊｜盤面｜操作」三欄，盤面以高度放到最大。所有元素 id 與舊版相同。
+
+## 測試
+
+| 指令（在 `tests/`） | 內容 |
+| --- | --- |
+| `npm test` | 加密客戶端協定測試（伺服器身分、竄改、重放、斷線重送）＋數學健檢（固定種子可重現、RTP 約 96%） |
+| `npm run ui` | 介面煙霧測試：桌機、手機直式／橫式、平板、小手機各開一次，檢查沒有錯誤、元件都在畫面內不重疊、旋轉扣注與派彩正確 |
+
+GitHub Actions（`.github/workflows/ci.yml`）每次 push 會跑這兩項。
 
 ## 工具
 
