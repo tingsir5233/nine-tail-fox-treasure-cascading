@@ -84,6 +84,7 @@ button:focus-visible{outline:3px solid #9fe7ff;outline-offset:2px}
 .cell.win{background:radial-gradient(circle,rgba(255,224,138,.28),rgba(255,224,138,.04) 70%);box-shadow:inset 0 0 0 2px rgba(255,224,138,.85),0 0 18px rgba(255,200,80,.45)}
 .cell.win .tile{animation:pulse .45s ease-in-out infinite alternate;filter:drop-shadow(0 0 10px #ffe08a) brightness(1.18)}
 .cell.dim .tile{opacity:.3;filter:grayscale(.6)}
+.cell.keep{box-shadow:inset 0 0 0 2px rgba(255,224,138,.9),0 0 14px rgba(255,200,80,.35)}
 .cell.pop .tile{transform:scale(.1) rotate(80deg);opacity:0}
 .cell.spawn .tile{animation:spawn .5s ease-out}
 @keyframes pulse{from{transform:scale(.95)}to{transform:scale(1.09)}}
@@ -132,7 +133,7 @@ button:focus-visible{outline:3px solid #9fe7ff;outline-offset:2px}
 @keyframes flash{0%{color:#9dffb9;text-shadow:0 0 14px rgba(120,255,170,.9)}100%{color:#fff;text-shadow:none}}
 .betbox{grid-area:bet;padding-right:6px}
 .stepper{display:flex;align-items:center;gap:8px}
-.stepper button{width:34px;height:34px;border-radius:50%;padding:0;font-size:22px;line-height:1;font-weight:700;color:var(--gold-hi);
+.stepper button{width:44px;height:44px;border-radius:50%;padding:0;font-size:22px;line-height:1;font-weight:700;color:var(--gold-hi);
   border:2px solid transparent;background:radial-gradient(circle at 35% 30%,#3a4790,#161b44) padding-box,var(--frame) border-box}
 .stepper button:not(:disabled):active{transform:scale(.9)}
 .stepper button:disabled{opacity:.35;cursor:not-allowed}
@@ -178,7 +179,7 @@ button:focus-visible{outline:3px solid #9fe7ff;outline-offset:2px}
 @media (max-width:1100px) and (orientation:portrait),(max-width:560px){
   .scene{grid-template-columns:1fr;grid-template-rows:auto auto auto minmax(0,1fr) auto;grid-template-areas:"top" "left" "board" "right" "con";column-gap:0;
     --bs:min(calc(100vw - 20px),calc((100dvh - 400px) * var(--ratio)),760px)}
-  .scene::before{width:56px;height:56px;left:auto;right:18%;top:56px}
+  .scene::before{width:40px;height:40px;left:auto;right:12px;top:64px} /* 月亮放到倍率牌右邊，不疊在牌上 */
   .top{padding:10px 12px 2px}
   .round{width:44px;height:44px}
   .left{justify-content:center;padding:6px 0 2px}
@@ -207,14 +208,14 @@ button:focus-visible{outline:3px solid #9fe7ff;outline-offset:2px}
 }
 /* ===== 手機橫式（矮螢幕） ===== */
 @media (max-height:520px) and (orientation:landscape){
-  .scene{min-height:0;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);grid-template-rows:minmax(0,1fr);grid-template-areas:"left board con";column-gap:12px;
-    --bs:min(calc((100dvh - 26px) * var(--ratio)),calc(100vw - 420px))}
-  .scene::before{width:48px;height:48px;top:10px;left:auto;right:8px;opacity:.5}
+  .scene{min-height:0;grid-template-columns:minmax(132px,1fr) auto minmax(192px,1fr);grid-template-rows:minmax(0,1fr);grid-template-areas:"left board con";column-gap:12px;
+    --bs:min(calc((100dvh - 26px) * var(--ratio)),calc(100vw - 364px))}
+  .scene::before{display:none}
   .top{position:absolute;left:0;top:0;right:auto;padding:8px;flex-direction:column;align-items:flex-start;gap:8px;z-index:20}
-  .top .logo{display:none}
-  .round{width:40px;height:40px}
+  .top .logo{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap} /* 畫面上隱藏，讀屏仍唸得到遊戲名稱 */
+  .round{width:44px;height:44px}
   .left{flex-direction:column;justify-content:center;align-items:flex-end;padding-left:56px}
-  .tablet{width:88px;padding:10px 6px 12px;gap:4px;border-radius:44px 44px 12px 12px}
+  .tablet{width:76px;padding:10px 4px 12px;gap:4px;border-radius:44px 44px 12px 12px}
   .tablet small{font-size:11px}
   .tablet div{font-size:15px}.tablet div:last-child{font-size:24px}.tablet div:only-of-type{font-size:30px}
   .right{display:none}
@@ -223,15 +224,16 @@ button:focus-visible{outline:3px solid #9fe7ff;outline-offset:2px}
   .board::before,.board::after{display:none}
   .grid{gap:3px}
   .fsbar{top:-4px;font-size:13px;padding:2px 14px}
-  .console{justify-self:start;align-self:center;width:auto;max-width:200px;margin:0;grid-template-columns:1fr;grid-template-areas:"win" "bal" "bet" "ctl";gap:6px;padding:8px;border-radius:18px}
+  .console{justify-self:start;align-self:center;width:auto;max-width:184px;margin:0;grid-template-columns:1fr;grid-template-areas:"win" "bal" "bet" "ctl";gap:6px;padding:8px;border-radius:18px}
   .stat{height:auto;padding:4px 10px}
   .stat > span{font-size:11px}
   .stat b{font-size:17px}
   .winbox b{font-size:20px}
-  .stepper{gap:4px}.stepper button{width:30px;height:30px;font-size:18px}.stepper b{min-width:40px}
-  .cluster{justify-content:center;gap:8px}
+  .stepper{gap:4px}.stepper button{width:44px;height:44px;font-size:20px}.stepper b{min-width:44px}
+  .cluster{justify-content:center;gap:6px}
+  .winbox .wintag{position:static;transform:none;margin:3px auto 0;padding:1px 8px;font-size:11px;border-width:1px;box-shadow:none;white-space:normal;text-align:center}
   .float{font-size:13px;padding:1px 7px}
-  .spin{width:72px;height:72px;margin:0}
+  .spin{width:64px;height:64px;margin:0}
   .spin svg{width:34px;height:34px}
   .autopop{right:auto;left:0;bottom:calc(100% + 6px)}
 }
@@ -282,9 +284,45 @@ td.w{color:var(--good);font-weight:700}
 .net{position:absolute;z-index:30;left:50%;top:74px;transform:translateX(-50%);display:none;width:max-content;max-width:calc(100vw - 24px);padding:6px 16px;border-radius:16px;font-size:13px;font-weight:700;text-align:center;background:rgba(120,20,30,.94);border:1px solid #ff9aa2;box-shadow:0 6px 18px rgba(0,0,0,.45)}
 .net.show{display:block}
 .net.ok{background:rgba(20,90,60,.92);border-color:#8ff0bf}
+/* 結算後留在盤面下緣的中獎說明 */
+.wintag{position:absolute;z-index:8;left:50%;bottom:-15px;transform:translateX(-50%);white-space:nowrap;padding:3px 14px;border-radius:999px;font-weight:800;font-size:14px;color:#fff3c2;
+  background:linear-gradient(180deg,#3d2300,#1a0f00);border:1.5px solid var(--gold);box-shadow:0 4px 12px rgba(0,0,0,.5);pointer-events:none}
 
+
+/* 矮的直式手機（如 360×640）：盤面和操作區之間放不下九尾狐，乾脆不畫，免得只露出半顆頭 */
+@media (orientation:portrait) and (max-height:700px){.right{display:none}.scene{--bs:min(calc(100vw - 20px),calc((100dvh - 372px) * var(--ratio)),760px)}}
+
+/* 5×5 直式時盤面下緣離操作面板太近，中獎說明改放盤面上緣 */
+@media (orientation:portrait){.wintag{top:-15px;bottom:auto}}
 .scene{--ratio:1;--bs-max:700px}
 /* 減少動態效果：關閉裝飾動畫，但保留符號下落（.cell 由 app.js 內嵌 transition 控制），否則看不出盤面在轉動 */
 @media (prefers-reduced-motion:reduce){*:not(.cell),*::before,*::after{animation:none!important;transition:none!important}}
 .scene{grid-template-rows:auto minmax(0,1fr) auto}
 @media (max-width:1100px) and (orientation:portrait),(max-width:560px){.scene{--bs:min(calc(100vw - 20px),calc(100dvh - 400px),640px)}.right{display:none}}
+
+/* ===== 對照熱門作補齊的項目 ===== */
+.reeltease{position:absolute;z-index:6;pointer-events:none;border-radius:12px;box-shadow:0 0 0 2px #ffe08a,0 0 26px rgba(255,200,80,.8);
+  background:repeating-linear-gradient(180deg,rgba(255,224,138,.22) 0 16px,rgba(255,255,255,0) 16px 46px);background-size:100% 92px;animation:teaseRoll .22s linear infinite}
+@keyframes teaseRoll{to{background-position:0 92px}}
+.banner.pulse .bt{animation:tierUp .45s cubic-bezier(.3,1.6,.5,1)}
+@keyframes tierUp{from{transform:scale(1.6)}to{transform:scale(1)}}
+.autopop{flex-direction:column;align-items:stretch;border-radius:18px;padding:10px 12px;gap:8px;white-space:normal;width:max-content;max-width:calc(100vw - 24px)}
+.autopop.show{display:flex}
+.autopop .aprow{display:flex;gap:6px}
+.autopop .apopt{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink);min-height:44px}
+.autopop select{min-height:40px;border-radius:10px;background:#1b2444;color:var(--ink);border:1px solid var(--line);padding:0 6px;font-size:13px}
+.autopop input[type=checkbox]{width:22px;height:22px;accent-color:var(--gold)}
+.betbox{position:relative}
+#betTxt{cursor:pointer;border-radius:8px;padding:0 4px;min-height:44px;display:inline-grid;place-items:center}
+#betTxt:focus-visible{outline:2px solid var(--gold)}
+.betpop{position:absolute;z-index:12;left:0;bottom:calc(100% + 10px);display:none;grid-template-columns:repeat(5,48px);gap:6px;padding:10px;background:#10172e;border:2px solid var(--gold2);border-radius:16px;box-shadow:0 10px 30px rgba(0,0,0,.6)}
+.betpop.show{display:grid;animation:bannerIn .2s ease-out}
+.betpop button{height:44px;border-radius:12px;border:1px solid var(--line);background:rgba(255,255,255,.07);font-weight:800;font-size:13px;font-variant-numeric:tabular-nums}
+.betpop button.on{background:var(--gold);color:#2a1700;border-color:#fff3c2}
+.sessline{grid-column:1/-1;display:flex;justify-content:space-between;gap:10px;font-size:11px;color:var(--mute);padding:0 6px;font-variant-numeric:tabular-nums}
+.sessline b{color:#ffb4a8;font-weight:700}
+.paynote{margin:4px 0 6px;font-size:13px;color:var(--mute)}
+#payTbl .px{display:block;font-size:11px;color:var(--mute);font-weight:400}
+@media (orientation:portrait) and (max-width:700px){.betpop{left:50%;transform:translateX(-50%)}}
+/* 手機橫式：操作區在右側，選單改從操作區左邊打開 */
+@media (max-height:520px) and (orientation:landscape){.betpop{grid-template-columns:repeat(5,44px);left:auto;right:calc(100% + 18px);bottom:-40px}.autopop{left:auto;right:calc(100% + 14px);bottom:0;transform:none}.sessline{flex-direction:column;gap:0}}
