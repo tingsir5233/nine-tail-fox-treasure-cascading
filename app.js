@@ -41,6 +41,8 @@
     turbo: false, hist: [], rng: E.cryptoRng(),
     net: 'off',       // 連線模式：connecting / ready / down
     gameOff: false,   // 後台關閉這款遊戲
+    acct: null,       // 目前連線的帳號編號（伺服器給的 player.id）
+    owed: false,      // 這個帳號有一注還沒確認結果：補完才能再轉
   };
 
   function load(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
@@ -321,7 +323,7 @@
     if (ONLINE) {
       actx();
       res = await onlineSpin(B);   // 伺服器決定結果與餘額
-      if (!res) { S.busy = false; ui(); return; }
+      if (!res) { S.busy = false; ui(); if (S.owed) retryResume(); return; }
     }
 
     const round = res ? res.round : E.playRound(S.rng, CFG, true);
@@ -398,11 +400,31 @@
     el.className = 'net show' + (kind === 'ok' ? ' ok' : '');
     if (ms) netNotice.t = setTimeout(() => netNotice(null), ms);
   }
-  function canPlay() { return !ONLINE || (S.net === 'ready' && !S.gameOff); }
+  function canPlay() { return !ONLINE || (S.net === 'ready' && !S.gameOff && !S.owed); }
   const PEND_KEY = 'foxslot-pending-' + GAME;
   const TOKEN_KEY = 'foxslot-token';
-  const dropPend = () => { try { localStorage.removeItem(PEND_KEY); } catch (e) { /* 瀏覽器停用儲存空間 */ } };
   let net = null;
+  // 舊版的待補注單沒記帳號，無法確認是誰的，不能重送（若已結算，伺服器的餘額和紀錄本來就包含它）
+  if (ONLINE) { try { localStorage.removeItem(PEND_KEY); } catch (e) { /* ignore */ } }
+
+  /* 待補注單：送出前存檔，確定有結果才刪。每個帳號各存一筆，換帳號時不會用別人的錢重送，也不會互相覆蓋。
+   * at＝下注時間（毫秒）；超過 PEND_TTL_MS 就不再重送。 */
+  const PEND_TTL_MS = 10 * 60 * 1000;   // 待補注單有效時間；Cocos 版在 net.ts 有同名設定，要一起改
+  const pendKey = acct => `${PEND_KEY}-${acct}`;
+  let held = null;   // 同一筆也留在記憶體：存檔寫不進去時，這一頁沒關掉前仍然補得回來
+  function readPend() {
+    const p = S.acct == null ? null : load(pendKey(S.acct));
+    return p && p.betId ? p : held && held.acct === S.acct ? held : null;
+  }
+  function clearPend(acct, betId) {   // 只刪自己那一筆（另一個分頁可能已經存了新的）
+    if (held && held.betId === betId) held = null;
+    const p = load(pendKey(acct));
+    if (p && p.betId === betId) { try { localStorage.removeItem(pendKey(acct)); } catch (e) { /* ignore */ } }
+  }
+  // 伺服器查過 betId 之後才會回的拒絕：這注確定沒有成立。其他錯誤（逾時、斷線、backend_unavailable、server_error…）都可能已經結算
+  const REJECTED = ['insufficient', 'bet_limit', 'game_disabled', 'frozen', 'bet_id_conflict', 'bad_bet', 'bad_game', 'bad_bet_id'];
+  // 查 betId 之前就擋下的拒絕：只有這注從沒送出過時，才能確定沒有成立
+  const REFUSED = ['rate_limited', 'unauthorized'];
 
   async function serverKeyFor(url) {
     if (NETCFG.serverKey) return NETCFG.serverKey;
@@ -422,10 +444,12 @@
       onState: (st, info) => {
         if (st === 'ready') {
           S.net = 'ready';
+          S.acct = info.player && info.player.id != null ? info.player.id : null;
           if (info.player && !S.busy) S.bal = info.player.balance;
           netNotice('已連線', 'ok', 1200);
+          resumePending();   // 第一次連上和每次重連都補；同步鎖住旋轉，補完才開放
         } else if (st === 'closed') {
-          S.net = 'down';
+          S.net = 'down'; S.cut = true;
           netNotice(!info.willRetry ? '已離線' : S.busy ? '連線中斷，重新連線中…這局以伺服器結果為準，不會重複扣款' : '連線中斷，重新連線中…');
         } else if (st === 'connecting' && S.net !== 'ready') {
           S.net = 'connecting';
@@ -455,7 +479,6 @@
     }
     await syncConfig();
     await syncHistory();
-    await resumePending();
     ui();
   }
 
@@ -485,40 +508,115 @@
     } catch (e) { /* 歷史讀不到不影響遊戲 */ }
   }
 
-  /** 上次重整／關頁時還沒收到結果的那一注：用同一個 betId 向伺服器要結果（已結算就回同一局，不會重複扣款） */
+  /** 還沒確認結果的那一注：用同一個 betId 向伺服器要結果（已結算就回同一局，不會重複扣款）。確認前 S.owed 鎖住旋轉。
+   *  不用 resend：斷線時直接失敗，重連後會再進來並重新核對帳號。 */
+  let resuming = false, resumeTimer = null, resumeTries = 0;
   async function resumePending() {
-    let p = null;
-    try { p = JSON.parse(localStorage.getItem(PEND_KEY) || 'null'); } catch (e) { /* ignore */ }
-    if (!p || !p.betId) return;
+    clearTimeout(resumeTimer);
+    if (resuming || S.busy || S.net !== 'ready') return;   // busy：這局的請求還在等，由 onlineSpin 處理
+    const p = readPend();
+    S.owed = !!p; ui();
+    if (!p) { resumeTries = 0; return; }
+    netNotice('正在確認上一局結果，完成後才能旋轉…');
+    resuming = true;
+    let done = false;
+    try { done = await settle(p, S.acct); } catch (e) {
+      if (e.code === 'unauthorized') { signedOut(); return; }   // 注單留著並維持鎖定，同一個帳號重新登入後再處理
+    } finally { resuming = false; }
+    if (!done) { retryResume(); return; }
+    resumeTries = 0;
+  }
+  /** 處理一筆待補注單；回傳 false＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
+  async function settle(p, acct) {
+    let r = null, err = null, bal = null;
+    const expired = !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
+    if (expired) {   // 過期不重送；若當時已結算，伺服器的餘額和紀錄已經包含它，所以只要重新同步
+      bal = await freshBalance();
+      if (bal === null) return false;
+    } else {
+      try { r = await net.request('spin', { game: GAME, bet: p.bet, betId: p.betId }); } catch (e) { err = e; }
+      if (acct !== S.acct) return false;
+      if (err && err.code === 'unauthorized') throw err;
+      if (err && !REJECTED.includes(err.code)) return false;
+      // 重送拿到的 balance 是那一局當時的餘額，之後可能又玩過別的遊戲，所以重新查一次
+      if (r && !r.replayed) bal = r.balance;
+      else if (err && err.data && typeof err.data.balance === 'number') bal = err.data.balance;
+      else bal = await freshBalance();
+      if (bal === null) return false;
+    }
+    if (acct !== S.acct) return false;
+    clearPend(acct, p.betId);
+    S.bal = bal;
+    if (err) await onRejected(err);
+    await syncHistory();
+    S.owed = false; ui();
+    if (expired) netNotice(`上一局（投注 ${fmt(p.bet)}）超過 ${fmt(PEND_TTL_MS / 60000)} 分鐘未確認，不再重送；餘額與紀錄已同步`, null, 5000);
+    else if (r) netNotice(`上一局已結算：投注 ${fmt(p.bet)}，贏分 ${fmt(r.win)}`, 'ok', 4000);
+    else netNotice(`上一局沒有成立：${err.message}`, null, 4000);
+    return true;
+  }
+  /** 稍後再試（2 秒起、最多 30 秒一次）；斷線時不必等，重連會立刻處理 */
+  function retryResume() {
+    clearTimeout(resumeTimer);
+    resumeTimer = setTimeout(resumePending, Math.min(30000, 2000 * Math.pow(2, resumeTries++)));
+  }
+  /** 向伺服器查目前帳號的最新餘額；查不到回 null，登入失效丟出 unauthorized。
+   *  先查 history：訪客權杖過期時，直接 auth 會讓後台開一個新訪客，history 則只會被拒絕。
+   *  auth 沒成功時閘道會清掉這條連線的權杖，之後的請求都會被當成未登入；所以關掉連線，讓它用原權杖重連（重連後會再補一次） */
+  async function freshBalance() {
+    const acct = S.acct, ws = net.ws;
+    let asked = false;
     try {
-      const r = await net.request('spin', { game: GAME, bet: p.bet, betId: p.betId }, { resend: true });
-      dropPend();
-      S.bal = r.balance;
-      await syncHistory();
-      netNotice(`上一局已結算：投注 ${fmt(p.bet)}，贏分 ${fmt(r.win)}`, 'ok', 4000);
+      await net.request('history', { game: GAME, limit: 1 });
+      asked = true;
+      const { player } = await net.request('auth', { token: net.token });
+      if (!player || acct !== S.acct) return null;
+      if ((player.id ?? null) !== acct) throw Object.assign(new Error('登入已失效'), { code: 'unauthorized' });
+      return player.balance;
     } catch (e) {
-      if (e.code !== 'disconnected' && e.code !== 'timeout') dropPend();
+      if (e.code === 'unauthorized') throw e;
+      if (asked) { try { ws.close(); } catch (x) { /* 已關閉 */ } }
+      return null;
     }
   }
+  async function onRejected(e) {
+    if (e.code === 'game_disabled') S.gameOff = true;
+    if (e.code === 'bet_limit') await syncConfig();
+  }
+  function signedOut() {
+    try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ }
+    netNotice('登入已失效，請重新整理頁面');
+  }
 
-  /** 連線模式的一注：回傳伺服器結果；失敗回 null（餘額還原成伺服器告知的數字） */
+  /** 連線模式的一注：回傳伺服器結果；失敗回 null（餘額還原成伺服器告知的數字）。結果不明時設 S.owed，由 resumePending 補 */
   async function onlineSpin(B) {
+    const acct = S.acct;
+    const fail = () => { S.stop = true; S.auto = 0; return null; };
+    if (readPend()) {   // 另一個分頁有一注還沒確認：先補完，不覆蓋
+      S.bal = round2(S.bal + B); S.owed = true;
+      return fail();
+    }
     const betId = window.FoxWSClient.newBetId();
-    try { localStorage.setItem(PEND_KEY, JSON.stringify({ betId, bet: B })); } catch (e) { /* ignore */ }
+    held = { acct, betId, bet: B, at: Date.now() };
+    if (acct != null) store(pendKey(acct), held);
+    S.cut = false;   // 這注等待期間有沒有斷過線（斷過就可能重送過）
     try {
       const r = await net.request('spin', { game: GAME, bet: B, betId }, { resend: true });
-      dropPend();
+      clearPend(acct, betId);
       return r;
     } catch (e) {
-      const keep = e.code === 'disconnected' || e.code === 'timeout';
-      if (!keep) dropPend();
+      const dead = REJECTED.includes(e.code) || (REFUSED.includes(e.code) && !S.cut);
       S.bal = typeof (e.data && e.data.balance) === 'number' ? e.data.balance : round2(S.bal + B);
-      if (e.code === 'game_disabled') S.gameOff = true;
-      if (e.code === 'bet_limit') await syncConfig();
-      if (e.code === 'unauthorized') { try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ } }
-      netNotice(keep ? '伺服器沒有回應，重新連線後會自動補回這局結果' : e.message, null, keep ? 0 : 3500);
-      S.stop = true; S.auto = 0;
-      return null;
+      if (dead) {
+        clearPend(acct, betId);
+        await onRejected(e);
+        netNotice(e.message, null, 3500);
+      } else {
+        S.owed = true;
+        netNotice('伺服器沒有回應，會自動補回這局結果，完成後才能旋轉');
+      }
+      if (e.code === 'unauthorized') signedOut();
+      return fail();
     }
   }
 
