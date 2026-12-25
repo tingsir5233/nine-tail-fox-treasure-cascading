@@ -22,10 +22,13 @@ function world(t) {
   globalThis.fetch = async () => ({ json: async () => ({ spki: 'x' }) });
   globalThis.FoxWSClient = {
     newBetId: () => `bet-${++n}`,
+    isLocalDev: u => /^ws:\/\/(fake|127\.0\.0\.1)/.test(u),
     FoxWS: class {
       constructor(o) { this.o = o; this.token = o.token; this.state = 'idle'; w.net = this; this.ws = { close: () => { this.down(); setTimeout(() => this.up(), 20); } }; }   // 真的 foxws.js：連線關掉後會自動重連
-      async connect() { if (this.state !== 'ready') this.up(); }
+      async connect() { w.connects = (w.connects || 0) + 1; if (w.frozen) { this.stop('frozen'); throw Object.assign(new Error('frozen'), { code: 'frozen', data: {} }); } if (w.authError) throw Object.assign(new Error(w.authError), { code: w.authError, data: {} }); if (this.state !== 'ready') this.up(); }
+      close() { w.closed = true; this.state = 'closed'; }
       up() { w.wiped = false; this.state = 'ready'; this.player = { id: this.token, balance: w.bal[this.token] }; this.o.onState('ready', { player: this.player }); }
+      stop(code) { this.state = 'closed'; this.o.onState('closed', { willRetry: false, error: Object.assign(new Error('帳號已停用，請洽客服'), { code }) }); }   // 重連驗證被拒：foxws.js 停止重連
       down() { this.state = 'closed'; this.o.onState('closed', { willRetry: true }); }
       async request(op, d) {
         const tk = this.token, fail = code => { throw Object.assign(new Error(code), { code, data: {} }); };
@@ -133,4 +136,70 @@ test('Cocos：瀏覽器停用儲存空間（讀、寫、刪都丟例外）仍能
   const sys = globalThis.__ccSys, ls = sys.localStorage, no = () => { throw new Error('SecurityError'); };
   t.after(() => { sys.localStorage = ls; }); sys.localStorage = { getItem: no, setItem: no, removeItem: no };
   const { a } = await open(); await a.spin('cascading', 10); assert.equal(a.owed, false);
+});
+
+test('Cocos：旋轉時登入失效，通知一次、丟掉權杖、關掉連線，之後不再送出', async t => {
+  const { w, open } = world(t); const { a } = await open();
+  w.mode = 'unauthorized'; await assert.rejects(a.spin('cascading', 10)); await assert.rejects(a.spin('cascading', 10), e => e.code === 'unauthorized'); await assert.rejects(a.session());
+  assert.ok(a.signedOut && w.closed); assert.equal(w.events.filter(e => e.kind === 'signedOut').length, 1);
+  assert.equal(mem.get('foxslot-token'), undefined); assert.equal(w.log.length, 1);
+});
+
+test('Cocos：重開時權杖已失效，會通知而不是默默離線', async t => {
+  const { w, open } = world(t); w.authError = 'unauthorized';
+  const a = new GameApi(); a.onPending = e => w.events.push(e);
+  await assert.rejects(a.session()); assert.ok(a.signedOut); assert.equal(w.events.length, 1); assert.equal(mem.get('foxslot-token'), undefined);
+});
+
+test('Cocos：連線反覆中斷時，補單遵守重試間隔，不會每次重連都重送', async t => {
+  const { w, open } = world(t); const { a } = await open();
+  w.mode = 'backend_unavailable'; await assert.rejects(a.spin('cascading', 10)); const n = w.log.length;
+  for (let i = 0; i < 15; i++) { w.net.down(); w.net.up(); await tick(50); }
+  assert.ok(w.log.length - n <= 2, `重連 15 次重送了 ${w.log.length - n} 次`); assert.ok(a.owed);
+  w.mode = 'ok'; assert.ok(await until(() => !a.owed), '恢復後沒有補回'); assert.equal(w.rounds.size, 1);
+});
+
+test('Cocos：重連時帳號被停用，提示一次原因、保留權杖與注單，解除後自動恢復', async t => {
+  const { w, open } = world(t); const { a } = await open();
+  const real = globalThis.setTimeout; t.after(() => { globalThis.setTimeout = real; clearTimeout(a.reconnect); });
+  globalThis.setTimeout = (f, ms, ...x) => real(f, ms === 30000 ? 30 : ms, ...x);   // 30 秒重試縮短
+  w.mode = 'timeout'; await assert.rejects(a.spin('cascading', 10)); const { betId } = pend();
+  w.frozen = true; w.net.down(); w.net.stop('frozen'); await tick(200);
+  assert.ok(w.connects > 3, '沒有定時重試');
+  assert.deepEqual(w.events.map(e => [e.kind, e.message]), [['frozen', '帳號已停用，請洽客服']]);
+  assert.equal(mem.get('foxslot-token'), 'A'); assert.equal(pend().betId, betId);
+  w.mode = 'ok'; w.frozen = false;
+  assert.ok(await until(() => !a.owed), '解除停用後沒有恢復'); assert.ok(w.rounds.has('A:' + betId)); await a.spin('cascading', 10);
+});
+
+test('Cocos：旋轉中斷線、重連才發現帳號停用，注單可能已結算，要保留', async t => {
+  const { w, open } = world(t); const { a } = await open();
+  t.after(() => clearTimeout(a.reconnect));
+  w.net.request = async () => { w.net.down(); w.net.stop('frozen'); throw Object.assign(new Error('x'), { code: 'frozen', data: {} }); };
+  await assert.rejects(a.spin('cascading', 10), e => e.code === 'frozen'); assert.ok(a.owed && pend());
+});
+
+test('Cocos：同一瀏覽器已換帳號，舊分頁登入失效時不刪、不蓋掉新帳號的權杖', async t => {
+  const { w, open } = world(t); const { a } = await open();
+  w.net.o.onToken('A2'); assert.equal(mem.get('foxslot-token'), 'A2');   // 沒人換帳號時照常更新
+  mem.set('foxslot-token', 'B');
+  w.net.o.onToken('G'); assert.equal(mem.get('foxslot-token'), 'B');
+  w.mode = 'unauthorized'; await assert.rejects(a.spin('cascading', 10)); assert.ok(a.signedOut); assert.equal(mem.get('foxslot-token'), 'B');
+});
+
+for (const fail of [0, 1]) test(`Cocos：注單已在另一個分頁補完，這一頁同步餘額並通知畫面解鎖${fail ? '（查餘額先失敗一次）' : ''}`, async t => {
+  const { w, open } = world(t); const { a } = await open();
+  w.mode = 'timeout'; await assert.rejects(a.spin('cascading', 10));
+  mem.clear(); a.held = null; w.bal.A = 555; w.mode = 'ok'; w.authFail = fail; const n = w.log.length;   // 另一個分頁：補完並刪掉注單
+  a.resumePending();
+  assert.ok(await until(() => w.events.length), '沒有通知畫面'); assert.equal(w.events[0].kind, 'synced'); assert.equal(w.events[0].balance, 555);
+  assert.equal(a.owed, false); assert.equal(w.log.length, n); await a.spin('cascading', 10);
+});
+
+test('Cocos：正式網站不記住 ?ws=，也清掉以前記住的；本機開發才會記住', t => {
+  world(t); t.after(() => { delete globalThis.location; });
+  const at = (host, search) => { globalThis.location = { protocol: 'https:', hostname: host, host, search }; return new GameApi().base; };
+  assert.equal(at('game.test', '?ws=wss://evil.test/ws'), 'wss://evil.test/ws');   // 這次仍會用，但沒有公鑰或簽章不符都連不上
+  assert.equal(mem.get('foxslot-ws'), undefined); assert.equal(at('game.test', ''), 'wss://game.test/ws');
+  assert.equal(at('localhost', '?ws=ws://127.0.0.1:9/ws'), 'ws://127.0.0.1:9/ws'); assert.equal(at('localhost', ''), 'ws://127.0.0.1:9/ws');
 });

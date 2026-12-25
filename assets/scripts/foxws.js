@@ -47,6 +47,19 @@
     return Array.from(r, x => x.toString(16).padStart(2, '0')).join('');
   }
 
+  const LOOPBACK = /^(localhost|127(\.\d{1,3}){3}|\[::1\])$/;
+  /** 本機開發：網頁和閘道都在本機。只有這種情況可以不填伺服器公鑰（否則任何人用一個網址就能冒充閘道、取走玩家權杖） */
+  function isLocalDev(url) {
+    try {
+      const loc = root.location;   // Node、原生平台沒有 location
+      const page = !loc || !loc.protocol || loc.protocol === 'file:' || LOOPBACK.test(loc.hostname);
+      return page && LOOPBACK.test(new URL(url).hostname);
+    } catch (e) { return false; }
+  }
+
+  // 重試也不會好的錯誤：停止自動重連
+  const FATAL = ['unauthorized', 'frozen', 'bad_server_key', 'no_server_key', 'no_crypto'];
+
   class FoxWSError extends Error {
     constructor(message, code, data) { super(message); this.code = code || 'error'; this.data = data || {}; }
   }
@@ -56,7 +69,7 @@
   class FoxWS {
     constructor(opts) {
       this.url = opts.url;
-      this.serverKey = opts.serverKey || '';          // SPKI base64；空白＝不驗證（僅限開發，會警告）
+      this.serverKey = opts.serverKey || '';          // SPKI base64；空白＝不驗證（只有本機開發可以，其他情況拒絕連線）
       this.token = opts.token || null;
       this.guest = opts.guest !== false;               // 沒有權杖時是否建立訪客帳號（大廳要登入會員時設 false）
       this.onState = opts.onState || (() => {});
@@ -69,6 +82,7 @@
       this.nextId = 1;
       this.retry = 0;
       this.closedByUser = false;
+      this.wasReady = false;         // 曾經連上過：之後任何一次連線失敗都要繼續自動重連
       this.ready = null;
       this.player = null;
     }
@@ -79,12 +93,17 @@
     connect() {
       if (this.ready) return this.ready;
       this.closedByUser = false;
-      this.ready = this._open().catch(err => { this.ready = null; throw err; });
+      this.ready = this._open().catch(err => {
+        this.ready = null;
+        if (this.wasReady && !this.closedByUser) this._retryOrStop(err);
+        throw err;
+      });
       return this.ready;
     }
 
     async _open() {
       if (!subtle()) throw new FoxWSError('這個環境沒有 WebCrypto（需要 HTTPS 或 localhost）', 'no_crypto');
+      if (!this.serverKey && !isLocalDev(this.url)) throw new FoxWSError('尚未設定伺服器公鑰，為了保護帳號不會連線', 'no_server_key');
       this._set(STATE.CONNECTING, { attempt: this.retry });
       const S = subtle();
       const eph = await S.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
@@ -124,12 +143,28 @@
       this.sendSeq = 0;
       this.recvSeq = 0;
       this.chain = Promise.resolve();   // 依序解密
-      ws.onmessage = ev => { this.chain = this.chain.then(() => this._onFrame(ev.data)).catch(() => {}); };
-      ws.onclose = ev => this._onClose(ev);
+      ws.onmessage = ev => { this.chain = this.chain.then(() => (this.ws === ws ? this._onFrame(ev.data) : null)).catch(() => {}); };
       ws.onerror = () => {};
-      this.retry = 0;
-      // 驗證身分
-      const auth = await this._call('auth', this.token ? { token: this.token } : (this.guest ? {} : { guest: false }));
+      // 驗證身分。沒通過就關掉這條連線：留著不關，重連幾次就會占滿閘道對同一 IP 的連線上限
+      let auth, gone;
+      const lost = new Promise((_, reject) => { gone = reject; });
+      const id = this.nextId;
+      ws.onclose = ev => gone(new FoxWSError('連線中斷', 'disconnected', { code: ev && ev.code }));
+      const call = this._call('auth', this.token ? { token: this.token } : (this.guest ? {} : { guest: false }));
+      call.catch(() => {});
+      if (ws.readyState > 1) gone(new FoxWSError('連線中斷', 'disconnected'));   // 握手剛完成就被關掉
+      try {
+        auth = await Promise.race([call, lost]);
+        if (this.closedByUser) throw new FoxWSError('連線已關閉', 'closed');
+      } catch (e) {
+        ws.onclose = ws.onmessage = null;
+        const p = this.pending.get(id); if (p) { clearTimeout(p.timer); this.pending.delete(id); }
+        try { ws.close(); } catch (x) { /* 已關閉 */ }
+        throw e;
+      }
+      ws.onclose = ev => { if (this.ws === ws) this._onClose(ev); };
+      this.retry = 0;                // 驗證成功才重設等待時間，後台停擺時才會越等越久
+      this.wasReady = true;
       if (auth.token && auth.token !== this.token) { this.token = auth.token; this.onToken(auth.token); }
       this.player = auth.player;
       this._set(STATE.READY, { player: auth.player });
@@ -181,16 +216,17 @@
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null;
         if (this.closedByUser || this.ready) return;
-        this.connect().catch(e => {
-          if (['unauthorized', 'frozen', 'bad_server_key', 'no_crypto'].includes(e.code)) {
-            for (const [id, p] of this.pending) { clearTimeout(p.timer); p.reject(e); this.pending.delete(id); }
-            this._set(STATE.CLOSED, { error: e, willRetry: false });
-          } else {
-            this._set(STATE.CLOSED, { error: e, willRetry: true });
-            this._scheduleReconnect();
-          }
-        });
+        this.connect().catch(e => { if (!this.wasReady) this._retryOrStop(e); });   // 連上過的由 connect() 處理
       }, wait);
+    }
+
+    /** 重連失敗：重試也不會好的錯誤就停止，其他的排下一次 */
+    _retryOrStop(e) {
+      if (this.closedByUser) return;
+      const stop = FATAL.includes(e.code) || !this.reconnect;
+      if (stop) for (const [id, p] of this.pending) { clearTimeout(p.timer); p.reject(e); this.pending.delete(id); }
+      this._set(STATE.CLOSED, { error: e, willRetry: !stop });
+      if (!stop) this._scheduleReconnect();
     }
 
     /** 握手後、驗證前的內部呼叫 */
@@ -223,7 +259,7 @@
         const timer = setTimeout(() => { this.pending.delete(id); reject(new FoxWSError('伺服器回應逾時', 'timeout')); }, timeoutMs);
         this.pending.set(id, { resolve, reject, timer, op, body, resend });
         if (this.state === STATE.READY) this._send({ op, id, ...body }).catch(() => {});
-        else if (resend) this.connect().catch(() => this._scheduleReconnect());   // 連上後 _open 會重送
+        else if (resend) this.connect().catch(e => { if (!this.wasReady) this._retryOrStop(e); });   // 連上後 _open 會重送
       });
     }
 
@@ -236,7 +272,7 @@
     }
   }
 
-  const api = { FoxWS, FoxWSError, newBetId, STATE, _internal: { ivFor, aadFor, transcript, b64, unb64 } };
+  const api = { FoxWS, FoxWSError, newBetId, isLocalDev, STATE, _internal: { ivFor, aadFor, transcript, b64, unb64 } };
   if (typeof module === 'object' && module && module.exports) module.exports = api;
   if (root) root.FoxWSClient = api;   // 網頁、Cocos 插件腳本都從 globalThis.FoxWSClient 取用
 })(typeof globalThis !== 'undefined' ? globalThis : this);

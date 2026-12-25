@@ -3,6 +3,9 @@
  *   4 重整後不能搶在補單前轉   5 過期不重送   6 確定沒成立的注單會刪除   7 補回時用最新餘額   8 登入失效不無限重試
  *   9 過期又登入失效   10 存檔寫不進去時同一頁仍會補
  *   11／12 查餘額時後台剛好失敗，不能丟掉登入權杖
+ *   14 連線反覆中斷時補單遵守重試間隔   15 帳號停用時顯示原因，解除後自動恢復   16 斷線後才發現停用，注單保留
+ *   17 同瀏覽器換帳號後，舊分頁不刪新帳號的登入   18 注單已在另一個分頁補完，這一頁同步後解鎖
+ *   13 被取代的舊連線較晚關閉，不影響目前的連線
  * 需要「補單進行中」的檢查用 hold() 擋住伺服器回應，不靠固定毫秒。
  * 用法：node pending-bet.mjs（PW_EXECUTABLE 可指定瀏覽器） */
 import { createRequire } from 'module';
@@ -18,9 +21,10 @@ const E = globalThis.SlotEngine;
 
 // 假的 FoxWS：帳號編號＝權杖（正式伺服器一定會在 player.id 回傳帳號編號）
 const FAKE = `window.FoxWSClient={newBetId:()=>'bet-'+Math.random().toString(36).slice(2,10),
- FoxWS:class{constructor(o){this.o=o;this.token=o.token;window.__net=this;
+ FoxWS:class{constructor(o){this.o=o;this.token=o.token;(window.__nets=window.__nets||[]).push(this);window.__net=this;
    this.ws={close:()=>{this.o.onState('closed',{willRetry:true});setTimeout(()=>this.connect(),100)}}}   // 真的 foxws.js：連線關掉後會自動重連並重新驗證
-  async connect(){const r=await __srv('hello',{},this.token);this.o.onState('ready',r)}
+  async connect(){if(window.__nets.length===1&&localStorage.getItem('first-fails')){const e=new Error('x');e.code='network';throw e}
+   const r=await __srv('hello',{},this.token);if(r.err){const e=new Error(r.message||r.err);e.code=r.err;throw e}this.o.onState('ready',r)}
   async request(op,d){const r=await __srv(op,d,this.token);if(r&&r.err){const e=new Error(r.err);e.code=r.err;e.data={};throw e}return r}}};`;
 
 const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html; charset=utf-8' };
@@ -48,6 +52,7 @@ async function world() {
   const w = { bal: { A: 1000, B: 1000 }, rounds: new Map(), log: [], mode: 'ok', gate: null, cfgGate: null, expired: false, guests: 0, authFail: 0, wiped: false };
   const ctx = await browser.newContext();
   await ctx.exposeFunction('__srv', async (op, d, tk) => {
+    if (op === 'hello' && w.frozen) { w.tries = (w.tries || 0) + 1; return { err: 'frozen', message: '帳號已停用，請洽客服' }; }
     if (op === 'hello') { w.wiped = false; op = 'auth'; }
     else if (op === 'auth' && w.authFail > 0) { w.authFail--; w.wiped = true; return { err: 'backend_unavailable' }; }   // 閘道：auth 失敗時會清掉這條連線的權杖
     else if (w.wiped && (op === 'spin' || op === 'history')) return { err: 'unauthorized' };
@@ -84,6 +89,10 @@ async function world() {
     spin: async () => { await page.click('#spin'); await wait(100); await page.waitForFunction(() => !document.getElementById('spin').classList.contains('busy'), null, { timeout: 90000 }); },
     unlocked: () => page.waitForFunction(() => !document.getElementById('spin').disabled, null, { timeout: 40000 }).then(() => true, () => false),
     drop: () => page.evaluate(() => __net.o.onState('closed', { willRetry: true })),
+    // 重連驗證時帳號已停用：foxws.js 停止重連並回報原因
+    freeze: () => { w.frozen = true; return page.evaluate(() => __net.o.onState('closed', { willRetry: false, error: Object.assign(new Error('帳號已停用，請洽客服'), { code: 'frozen' }) })); },
+    // 把 30 秒的重試縮短，測試不必真的等
+    fast: () => page.evaluate(() => { const st = window.setTimeout; window.setTimeout = (f, ms, ...a) => st(f, ms === 30000 ? 100 : ms, ...a); }),
     reconnect: () => page.evaluate(b => __net.o.onState('ready', { player: { id: __net.token, balance: b } }), w.bal.A),
     /** 擋住某類回應直到呼叫回傳的函式 */
     hold: k => { let go; w[k] = new Promise(r => { go = r; }); return () => { w[k] = null; go(); }; },
@@ -169,6 +178,49 @@ const CASES = {
     ok(h.w.rounds.size === 1 && h.w.log.length > 1, '沒有以同一個 betId 重送'); ok(await h.bal() === h.w.bal.A, '餘額與伺服器不同');
   },
   async '11 補回後查餘額剛好失敗：不丟登入權杖，自動恢復'(h, ok) { await authHiccup(h, ok, false); },
+  async '13 舊連線較晚關閉，不會把已連上的頁面鎖成離線'(h, ok) {
+    await h.page.evaluate(() => localStorage.setItem('first-fails', '1')); await h.load();
+    ok(await h.unlocked(), '重試後沒有連上');
+    await h.page.evaluate(() => __nets[0].o.onState('closed', { willRetry: false }));
+    ok(!(await h.locked()) && !/已離線/.test(await h.notice()), '被舊連線鎖成離線');
+  },
+  async '14 連線反覆中斷時，補單遵守重試間隔'(h, ok) {
+    const id = await lose(h, 'backend_unavailable'), n = h.sent(id);
+    for (let i = 0; i < 15; i++) { await h.drop(); await h.reconnect(); await wait(50); }
+    ok(h.sent(id) - n <= 2, `重連 15 次重送了 ${h.sent(id) - n} 次`); ok(await h.locked(), '補完前可以旋轉');
+    h.w.mode = 'ok'; ok(await h.unlocked(), '恢復後沒有補回'); ok(h.w.rounds.size === 1, '重複下注');
+  },
+  async '15 帳號停用時顯示原因、保留權杖，解除後自動恢復'(h, ok) {
+    const token = () => h.page.evaluate(() => localStorage.getItem('foxslot-token'));
+    await h.fast(); await h.freeze();
+    ok(/帳號已停用/.test(await h.notice()), '重連時沒有顯示停用原因'); ok(await until(() => h.w.tries > 2), '沒有定時重試');
+    ok(/帳號已停用/.test(await h.notice()) && await h.locked() && await token() === 'A', '重試時原因、鎖定或權杖不見了');
+    h.w.frozen = false; ok(await h.unlocked(), '解除停用後沒有恢復'); ok(!/停用/.test(await h.notice()), '恢復後仍顯示停用');
+    h.w.frozen = true; await h.page.reload();
+    ok(await until(async () => /帳號已停用/.test(await h.notice())), '重新整理後沒有顯示停用原因'); ok(await token() === 'A', '重新整理後權杖被刪');
+  },
+  async '16 旋轉中斷線、重連才發現停用：注單保留，解除後補回'(h, ok) {
+    await h.fast();
+    await h.page.evaluate(() => { __net.request = async () => { const e = Object.assign(new Error('帳號已停用，請洽客服'), { code: 'frozen' }); __net.o.onState('closed', { willRetry: true }); __net.o.onState('closed', { willRetry: false, error: e }); throw e; }; });
+    h.w.frozen = true; await h.spin(); const p = await h.pend();
+    ok(p, '注單被刪'); ok(/帳號已停用/.test(await h.notice()), '沒有顯示停用原因');
+    h.w.frozen = false; ok(await h.unlocked(), '解除後沒有補回'); ok(p && h.w.rounds.has('A:' + p.betId) && h.w.rounds.size === 1, '沒有以同一個 betId 補回');
+  },
+  async '17 同瀏覽器換帳號後，舊分頁登入失效不刪新帳號的權杖'(h, ok) {
+    const token = v => h.page.evaluate(x => { if (x) localStorage.setItem('foxslot-token', x); return localStorage.getItem('foxslot-token'); }, v);
+    await token('B'); h.w.mode = 'unauthorized'; await h.spin();
+    ok(await until(async () => /重新整理/.test(await h.notice())), '沒有提示'); ok(await token() === 'B', '旋轉時 B 的權杖被刪');
+    await token('A'); h.w.mode = 'ok'; await h.load(); await h.unlocked(); await token('B');
+    await h.page.evaluate(() => { __net.o.onToken('G'); __net.o.onState('closed', { willRetry: false, error: Object.assign(new Error('x'), { code: 'unauthorized' }) }); });
+    ok(await token() === 'B', '重連時 B 的權杖被蓋掉或刪掉');
+    await h.load(); ok(await h.unlocked(), 'B 不能玩'); await h.spin(); ok(h.w.log.at(-1).tk === 'B', '重新整理後不是 B');
+  },
+  async '18 注單已在另一個分頁補完，這一頁同步餘額並解鎖'(h, ok) {
+    const id = await lose(h, 'backend_unavailable');
+    const b = await h.ctx.newPage(); h.w.mode = 'ok'; await b.goto(base);
+    ok(await h.unlocked(), '沒有解鎖'); ok(id && !(await h.pend()) && h.w.rounds.size === 1, '注單沒清掉或重複下注');
+    ok(await h.bal() === h.w.bal.A, '餘額與伺服器不同'); ok(!/正在確認/.test(await h.notice()), '提示沒有消失'); await b.close();
+  },
   async '12 過期後查餘額剛好失敗：不丟登入權杖，自動恢復'(h, ok) { await authHiccup(h, ok, true); },
 };
 async function authHiccup(h, ok, expired) {

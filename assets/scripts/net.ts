@@ -36,7 +36,7 @@ export class ApiError extends Error {
 export interface SpinResult { roundId: number; bet: number; win: number; balance: number; round: any; replayed?: boolean }
 interface Pending { game: string; bet: number; betId: string; at: number }
 /** 待補注單處理完的通知 */
-export interface PendingEvent { kind: 'settled' | 'rejected' | 'expired' | 'signedOut'; bet: number; win?: number; balance?: number; message?: string }
+export interface PendingEvent { kind: 'settled' | 'rejected' | 'expired' | 'signedOut' | 'frozen' | 'synced'; bet: number; win?: number; balance?: number; message?: string }
 export interface PlayerInfo { id: number; name: string; balance: number; status: string }
 
 function client(): any {
@@ -58,7 +58,9 @@ export class GameApi {
   game = '';
   /** 有一注還沒確認結果：補完才能再轉 */
   owed = false;
-  /** 待補注單處理完時呼叫（可能在背景重連後發生） */
+  /** 登入已失效：要重新整理才能再玩 */
+  signedOut = false;
+  /** 待補注單處理完、登入失效或帳號停用時呼叫（可能在背景重連後發生） */
   onPending: (ev: PendingEvent) => void = () => { /* 由 SlotBase 設定 */ };
   private ws: any = null;
   private acct: any = null;        // 目前連線的帳號編號（伺服器給的 player.id）
@@ -67,15 +69,25 @@ export class GameApi {
   private resuming: Promise<void> | null = null;
   private timer: any = null;
   private tries = 0;
+  private retryAt = 0;             // 最早什麼時候可以再補（重連也要遵守）
+  private myToken: string | null = null;   // 這條連線自己的權杖
+  private frozen = false;          // 帳號停用中（已提示過）
+  private reconnect: any = null;   // 停用後定時重連
   private held: (Pending & { acct: any }) | null = null;   // 同一筆也留在記憶體：存檔寫不進去時，沒關掉前仍然補得回來
 
   constructor() {
+    let param: string | null = null, page = '';
     try {
       const loc = (globalThis as any).location;
       const m = loc && /[?&]ws=([^&]*)/.exec(loc.search || '');
-      if (m) storage.setItem(WS_KEY, decodeURIComponent(m[1]));
+      if (m) param = decodeURIComponent(m[1]);
+      page = loc && /^https?:$/.test(loc.protocol) ? loc.hostname : '';
     } catch (e) { /* 原生平台沒有 location */ }
-    const saved = storage.getItem(WS_KEY);
+    // ?ws= 只有本機開發會記住。正式網站若也記住，玩家點一次惡意連結，之後每次都會連到（或連不上）那個網址
+    const dev = !page || /^(localhost|127\.0\.0\.1)$/.test(page);
+    if (!dev) storage.removeItem(WS_KEY);
+    else if (param !== null) storage.setItem(WS_KEY, param);
+    const saved = param !== null ? param : storage.getItem(WS_KEY);
     storage.removeItem(PEND_KEY);   // 舊版的待補注單沒記帳號，無法確認是誰的，不能重送
     this.base = (saved !== null && saved !== undefined ? saved : GameApi.defaultUrl()).trim();
   }
@@ -94,23 +106,26 @@ export class GameApi {
   }
 
   private async conn(): Promise<any> {
+    if (this.signedOut) throw new ApiError('登入已失效', 401, 'unauthorized');
     if (!this.ws) {
-      const { FoxWS } = client();
+      const { FoxWS } = client(), serverKey = SERVER_KEY || await this.devKey();
+      this.myToken = storage.getItem(TOKEN_KEY) || null;
       this.ws = new FoxWS({
-        url: this.base, serverKey: SERVER_KEY || await this.devKey(), token: storage.getItem(TOKEN_KEY) || null,
-        onToken: (t: string | null) => { if (t) storage.setItem(TOKEN_KEY, t); else storage.removeItem(TOKEN_KEY); },
+        url: this.base, serverKey, token: this.myToken,
+        onToken: (t: string | null) => this.setToken(t),
         onState: (st: string, info: any) => {
-          if (st === 'ready') { this.acct = info.player && info.player.id != null ? info.player.id : null; this.resumePending(); }
-          else if (st === 'closed') this.cut = true;
+          if (st === 'ready') { this.frozen = false; this.acct = info.player && info.player.id != null ? info.player.id : null; this.resumePending(); }
+          else if (st === 'closed') { this.cut = true; if (info.error) { this.checkAccount(info.error); this.stopped(info); } }
         },
       });
     }
-    try { await this.ws.connect(); } catch (e) { throw toApiError(e); }
+    try { await this.ws.connect(); } catch (e) { this.checkAccount(e); throw toApiError(e); }
     return this.ws;
   }
 
   /** 開發用：沒有釘選公鑰時向同一台閘道取（正式環境請填 SERVER_KEY） */
   private async devKey(): Promise<string> {
+    if (!client().isLocalDev(this.base)) return '';   // 只有本機開發可以；其他情況沒有公鑰就不連線（foxws.js 會拒絕）
     try {
       const url = this.base.replace(/^ws/, 'http').replace(/\/ws\/?$/, '/ws-key');
       const r = await fetch(url);
@@ -120,7 +135,7 @@ export class GameApi {
 
   private async call(op: string, body: any = {}, opts?: any): Promise<any> {
     const c = await this.conn();
-    try { return await c.request(op, body, opts); } catch (e) { throw toApiError(e); }
+    try { return await c.request(op, body, opts); } catch (e) { this.checkAccount(e); throw toApiError(e); }
   }
 
   /** 取得（或第一次建立）訪客帳號；也會補回上次中斷的那一注（補不回時 owed 維持 true，之後自動再試） */
@@ -128,6 +143,31 @@ export class GameApi {
     const c = await this.conn();
     await this.resumePending();
     return c.player;
+  }
+  /** 存下或刪除（t＝null）權杖。別的分頁可能已經換了帳號，所以只有存檔裡還是這條連線自己的權杖時才動它 */
+  private setToken(t: string | null) {
+    const now = storage.getItem(TOKEN_KEY) || null, mine = now === this.myToken || (t && !now);
+    this.myToken = t;
+    if (!mine) return;
+    if (t) storage.setItem(TOKEN_KEY, t); else storage.removeItem(TOKEN_KEY);
+  }
+  /** 登入失效：丟掉權杖、關掉連線並通知畫面（只通知一次）；重新整理後才能再玩 */
+  private checkAccount(e: any) {
+    if (!e || e.code !== 'unauthorized' || this.signedOut) return;
+    this.signedOut = true;
+    this.setToken(null);
+    clearTimeout(this.timer);
+    try { this.ws.close(); } catch (x) { /* 已關閉 */ }
+    this.onPending({ kind: 'signedOut', bet: 0 });
+  }
+  /** 重連遇到帳號停用等錯誤時 foxws.js 會停止：提示原因（只提示一次），並每 30 秒再試，後台解除停用後自動恢復 */
+  private stopped(info: any) {
+    if (info.willRetry || this.signedOut || info.error.code === 'no_server_key') return;
+    clearTimeout(this.reconnect);
+    this.reconnect = setTimeout(() => { this.ws.connect().catch(() => { /* 失敗會再進到這裡 */ }); }, 30000);
+    if (info.error.code !== 'frozen' || this.frozen) return;
+    this.frozen = true;
+    this.onPending({ kind: 'frozen', bet: 0, message: info.error.message });
   }
   /** 每注帶唯一 betId；斷線時等重連後以同一個 betId 重送，伺服器只扣一次款 */
   async spin(game: string, bet: number): Promise<SpinResult> {
@@ -145,8 +185,10 @@ export class GameApi {
       this.clearPend(acct, betId);
       return r;
     } catch (e) {
-      if (REJECTED.includes(e.code) || (REFUSED.includes(e.code) && !this.cut)) this.clearPend(acct, betId);
+      const unsure = e.code === 'frozen' && this.cut;   // 重連驗證時才發現帳號停用：斷線前那注可能已經結算
+      if ((REJECTED.includes(e.code) && !unsure) || (REFUSED.includes(e.code) && !this.cut)) this.clearPend(acct, betId);
       else this.owed = true;
+      this.checkAccount(e);
       throw toApiError(e);
     } finally { this.spinning = false; }
   }
@@ -171,22 +213,28 @@ export class GameApi {
     clearTimeout(this.timer);
     if (this.spinning || !this.ws || this.ws.state !== 'ready') return Promise.resolve();
     const p = this.readPend();
-    this.owed = !!p;
-    if (!p) { this.tries = 0; return Promise.resolve(); }
-    this.resuming = this.settle(p, this.acct).catch((e): PendingEvent | null => (e && e.code === 'unauthorized' ? { kind: 'signedOut', bet: p.bet } : null))   // 登入失效：注單留著並維持鎖定，同一個帳號重新登入後再處理
+    this.owed = !!p || this.owed;   // 沒有注單但還鎖著：別的分頁已經處理掉，只要同步餘額就能解鎖
+    if (!this.owed) { this.tries = this.retryAt = 0; return Promise.resolve(); }
+    const left = Math.min(30000, this.retryAt - Date.now());
+    if (left > 0) { this.timer = setTimeout(() => this.resumePending(), left); return Promise.resolve(); }   // 剛失敗過：重連也要等，連線反覆中斷時才不會一直重送
+    this.resuming = this.settle(p, this.acct).catch((e): null => { this.checkAccount(e); return null; })   // 登入失效：注單留著，同一個帳號重新登入後再處理
       .then(ev => {
       this.resuming = null;
-      if (ev) { this.tries = 0; this.onPending(ev); }
-      else this.timer = setTimeout(() => this.resumePending(), Math.min(30000, 2000 * Math.pow(2, this.tries++)));   // 2 秒起、最多 30 秒一次
+      if (ev) { this.tries = this.retryAt = 0; this.onPending(ev); }
+      else if (!this.signedOut) {   // 2 秒起、最多 30 秒一次
+        const wait = Math.min(30000, 2000 * Math.pow(2, this.tries++));
+        this.retryAt = Date.now() + wait;
+        this.timer = setTimeout(() => this.resumePending(), wait);
+      }
     });
     return this.resuming;
   }
 
-  /** 處理一筆待補注單；回傳 null＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
-  private async settle(p: Pending, acct: any): Promise<PendingEvent | null> {
+  /** 處理一筆待補注單（p＝null：別的分頁已處理，只同步餘額）；回傳 null＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
+  private async settle(p: Pending | null, acct: any): Promise<PendingEvent | null> {
     let r: any = null, err: any = null, balance: number | null = null;
-    const expired = !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
-    if (expired) {   // 過期不重送；若當時已結算，伺服器的餘額已經包含它，所以只要重新同步
+    const expired = !!p && !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
+    if (!p || expired) {   // 過期不重送；若當時已結算，伺服器的餘額已經包含它，所以只要重新同步
       balance = await this.freshBalance();
       if (balance === null) return null;
     } else {
@@ -202,9 +250,10 @@ export class GameApi {
       if (balance === null) return null;
     }
     if (acct !== this.acct) return null;
-    this.clearPend(acct, p.betId);
+    if (p) this.clearPend(acct, p.betId);
     if (this.ws.player) this.ws.player.balance = balance;
     this.owed = false;
+    if (!p) return { kind: 'synced', bet: 0, balance };
     const base = { bet: p.bet, balance };
     if (expired) return { kind: 'expired', ...base };
     return r ? { kind: 'settled', win: r.win, ...base } : { kind: 'rejected', message: err.message, ...base };

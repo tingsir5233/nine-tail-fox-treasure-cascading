@@ -85,3 +85,58 @@ test('旋轉中斷線：重連後同一個 betId 重送，只記一次帳', asyn
   assert.equal(st.balance, 1000 - 10 + 30);
   c.close();
 });
+
+/** 後台停擺的閘道：握手成功，但 auth 回錯誤（down 時）。記錄同時開著的連線數 */
+function flaky(t) {
+  const wss = new WebSocketServer({ port: 0 });
+  const st = { down: false, code: 'backend_unavailable', auths: 0, conns: [], open: 0, max: 0 };
+  wss.on('connection', ws => {
+    let ch = null; st.conns.push(ws); st.max = Math.max(st.max, ++st.open); ws.on('close', () => st.open--);
+    ws.on('message', raw => {
+      if (!ch) { const h = serverHandshake(JSON.parse(raw), key); ch = h.session; ws.send(JSON.stringify(h.welcome)); return; }
+      const m = ch.open(raw.toString());
+      if (m.op === 'auth') st.auths++;
+      ws.send(ch.seal(st.down ? { op: 'error', id: m.id, error: st.code, message: 'x' } : { op: m.op, id: m.id, player: { id: 1, balance: 1 } }));
+    });
+  });
+  t.after(() => new Promise(r => { for (const c of st.conns) c.terminate(); wss.close(r); }));
+  return new Promise(r => wss.on('listening', () => r({ url: `ws://127.0.0.1:${wss.address().port}`, st })));
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const until = async (fn, ms = 15000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) if (fn()) return true; return false; };
+
+test('已連線後斷線、後台停擺：每次重連失敗都關掉連線、越等越久，恢復後自動連上', async t => {
+  const { url, st } = await flaky(t);
+  const c = new FoxWS({ url, serverKey: key.publicSpkiB64 }); t.after(() => c.close());
+  await c.connect(); st.down = true; st.conns[0].terminate();
+  await sleep(6000);
+  assert.ok(st.auths >= 3 && st.auths <= 6, `6 秒內驗證 ${st.auths} 次`);   // 固定 0.5 秒重連會超過 10 次
+  assert.ok(st.max <= 2 && st.open <= 1, `同時開著 ${st.max} 條`);
+  st.down = false; assert.ok(await until(() => c.state === 'ready'), '沒有恢復');
+});
+
+test('斷線時送出其他請求（例如重設餘額）失敗，仍會繼續自動重連', async t => {
+  const { url, st } = await flaky(t);
+  const c = new FoxWS({ url, serverKey: key.publicSpkiB64 }); t.after(() => c.close());
+  await c.connect(); st.down = true; st.conns[0].terminate(); await until(() => c.state === 'closed');
+  await assert.rejects(c.request('reset', {})); st.down = false;
+  assert.ok(await until(() => c.state === 'ready'), '沒有再重連');
+});
+
+test('重連時登入已失效：停止重連並回報原因', async t => {
+  const { url, st } = await flaky(t); const seen = [];
+  const c = new FoxWS({ url, serverKey: key.publicSpkiB64, onState: (s, i) => seen.push([s, i]) }); t.after(() => c.close());
+  await c.connect(); st.down = true; st.code = 'unauthorized'; st.conns[0].terminate();
+  assert.ok(await until(() => seen.some(([s, i]) => s === 'closed' && i.error && i.error.code === 'unauthorized' && !i.willRetry)));
+  const n = st.auths; await sleep(1500); assert.equal(st.auths, n);
+});
+
+test('沒有伺服器公鑰：只有網頁和閘道都在本機才連線', async t => {
+  const { url, st } = await flaky(t);
+  await assert.rejects(new FoxWS({ url: 'wss://evil.test/ws' }).connect(), e => e.code === 'no_server_key');
+  globalThis.location = { protocol: 'https:', hostname: 'game.test' }; t.after(() => { delete globalThis.location; });
+  await assert.rejects(new FoxWS({ url, token: 'a'.repeat(64) }).connect(), e => e.code === 'no_server_key');
+  assert.equal(st.conns.length, 0);
+  globalThis.location = { protocol: 'http:', hostname: 'localhost' };
+  const c = new FoxWS({ url }); await c.connect(); c.close();
+});

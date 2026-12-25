@@ -27,6 +27,9 @@ jobs:
       - name: 待補注單測試（換帳號、後台逾時、重連、重整、過期）
         working-directory: tests
         run: npm run pending
+      - name: 離線多分頁與連線安全測試
+        working-directory: tests
+        run: npm run tabs
       - name: 失敗截圖
         if: failure()
         uses: actions/upload-artifact@v4
