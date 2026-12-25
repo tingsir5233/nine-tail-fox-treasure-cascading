@@ -19,7 +19,8 @@ export class Main extends SlotBase {
     simNote: '單局標準差很大（連鎖倍率會放大尾端）：10 萬局的 RTP 誤差約 ±10%，50 萬局約 ±7%，200 萬局約 ±3.5%；要看到 ±1% 需要上千萬局，請改用 Node 腳本。',
   };
 
-  protected idleSymbol(i: number) { return [0, 4, 1, 5, 2][i % 5]; } // 開場展示盤面
+  // 開場展示盤面：8 種符號斜向錯開，上下左右相鄰一定不同，不會出現 5 連群組（看起來像中獎但沒派彩）
+  protected idleSymbol(i: number) { return [0, 4, 1, 5, 2, 6, 3, 7][(((i / 5) | 0) * 2 + i % 5) % 8]; }
 
   // 倍率石板：由上到下顯示「再兩階、下一階、目前」；到頂時改顯示前兩階
   protected tabletValues(m: number) {
