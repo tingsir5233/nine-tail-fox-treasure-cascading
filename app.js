@@ -93,7 +93,8 @@
     c.innerHTML = '<div class="tile"></div>';
     $('grid').appendChild(c);
     cells.push(c);
-    setTile(c, [0, 4, 1, 5, 2][i % 5]); // 開場展示盤面
+    // 開場展示盤面：8 種符號斜向錯開，上下左右相鄰一定不同，不會出現 5 連群組（看起來像中獎但沒派彩）
+    setTile(c, [0, 4, 1, 5, 2, 6, 3, 7][(((i / COLS) | 0) * 2 + i % COLS) % 8]);
   }
 
   const DROP_ALL = new Array(N).fill(ROWS); // 整盤從上方落下

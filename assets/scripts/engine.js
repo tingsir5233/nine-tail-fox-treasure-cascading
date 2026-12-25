@@ -27,7 +27,7 @@
   /* ---------- 可調參數（sim.js 可用 JSON 覆寫任一欄位） ---------- */
   const DEFAULT = {
     weights: SYMBOLS.map(s => s.weight), // 一般符號權重（預設取自 SYMBOLS）
-    wildW: 4.28,                // 初始盤面 Wild 權重（用來把 RTP 校正到 96%）
+    wildW: 4.30,                // 初始盤面 Wild 權重（用來把 RTP 校正到 96%；2026-12-25 由 4.28 上調，2 億局驗證）
     bonusW: 1.6,                // 初始盤面（主遊戲）Bonus 權重
     maxMult: 1024,              // 連鎖倍率上限
     cap: 50000,                 // 單回合最高贏分（投注倍數）
