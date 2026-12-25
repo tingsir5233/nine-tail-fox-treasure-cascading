@@ -288,6 +288,7 @@ export class SlotBase extends Component {
     if (ev.kind === 'settled') this.banner('上一局已結算', `投注 ${fmt(ev.bet)}，贏分 ${fmt(ev.win || 0)}`, 2000);
     else if (ev.kind === 'expired') this.banner('上一局未確認', `超過 ${fmt(PEND_TTL_MS / 60000)} 分鐘，不再重送；餘額已同步`, 2400);
     else if (ev.kind === 'rejected') this.banner('上一局沒有成立', ev.message || '', 2000);
+    else if (ev.kind === 'synced') this.banner('上一局已確認', '已在另一個分頁處理，餘額已同步', 2000);
     else if (ev.kind === 'frozen') { if (!this.S.busy) this.frozenNotice(ev.message); }   // 旋轉中由 netError 提示
     else this.signedOutNotice();
   }
@@ -304,6 +305,7 @@ export class SlotBase extends Component {
     if (err && (err.status === 0 || unsure)) {
       try { const p = await this.api.session(); if (!this.owed) this.S.bal = p.balance; } catch (e2) { /* 仍連不上 */ }
     }
+    if (this.api.signedOut) { this.ui(); return; }   // 補單時才發現登入失效：同樣已提示，不要蓋掉
     if (err && err.code === 'bet_limit') await this.loadGameConfig(); // 後台改了投注範圍
     this.ui();
     if (unsure && !this.owed) return;   // 已補回，pendingDone 提示過了

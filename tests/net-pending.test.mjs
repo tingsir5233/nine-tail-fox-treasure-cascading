@@ -179,6 +179,23 @@ test('Cocos：旋轉中斷線、重連才發現帳號停用，注單可能已結
   await assert.rejects(a.spin('cascading', 10), e => e.code === 'frozen'); assert.ok(a.owed && pend());
 });
 
+test('Cocos：同一瀏覽器已換帳號，舊分頁登入失效時不刪、不蓋掉新帳號的權杖', async t => {
+  const { w, open } = world(t); const { a } = await open();
+  w.net.o.onToken('A2'); assert.equal(mem.get('foxslot-token'), 'A2');   // 沒人換帳號時照常更新
+  mem.set('foxslot-token', 'B');
+  w.net.o.onToken('G'); assert.equal(mem.get('foxslot-token'), 'B');
+  w.mode = 'unauthorized'; await assert.rejects(a.spin('cascading', 10)); assert.ok(a.signedOut); assert.equal(mem.get('foxslot-token'), 'B');
+});
+
+for (const fail of [0, 1]) test(`Cocos：注單已在另一個分頁補完，這一頁同步餘額並通知畫面解鎖${fail ? '（查餘額先失敗一次）' : ''}`, async t => {
+  const { w, open } = world(t); const { a } = await open();
+  w.mode = 'timeout'; await assert.rejects(a.spin('cascading', 10));
+  mem.clear(); a.held = null; w.bal.A = 555; w.mode = 'ok'; w.authFail = fail; const n = w.log.length;   // 另一個分頁：補完並刪掉注單
+  a.resumePending();
+  assert.ok(await until(() => w.events.length), '沒有通知畫面'); assert.equal(w.events[0].kind, 'synced'); assert.equal(w.events[0].balance, 555);
+  assert.equal(a.owed, false); assert.equal(w.log.length, n); await a.spin('cascading', 10);
+});
+
 test('Cocos：正式網站不記住 ?ws=，也清掉以前記住的；本機開發才會記住', t => {
   world(t); t.after(() => { delete globalThis.location; });
   const at = (host, search) => { globalThis.location = { protocol: 'https:', hostname: host, host, search }; return new GameApi().base; };

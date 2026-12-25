@@ -36,7 +36,7 @@ export class ApiError extends Error {
 export interface SpinResult { roundId: number; bet: number; win: number; balance: number; round: any; replayed?: boolean }
 interface Pending { game: string; bet: number; betId: string; at: number }
 /** 待補注單處理完的通知 */
-export interface PendingEvent { kind: 'settled' | 'rejected' | 'expired' | 'signedOut' | 'frozen'; bet: number; win?: number; balance?: number; message?: string }
+export interface PendingEvent { kind: 'settled' | 'rejected' | 'expired' | 'signedOut' | 'frozen' | 'synced'; bet: number; win?: number; balance?: number; message?: string }
 export interface PlayerInfo { id: number; name: string; balance: number; status: string }
 
 function client(): any {
@@ -70,6 +70,7 @@ export class GameApi {
   private timer: any = null;
   private tries = 0;
   private retryAt = 0;             // 最早什麼時候可以再補（重連也要遵守）
+  private myToken: string | null = null;   // 這條連線自己的權杖
   private frozen = false;          // 帳號停用中（已提示過）
   private reconnect: any = null;   // 停用後定時重連
   private held: (Pending & { acct: any }) | null = null;   // 同一筆也留在記憶體：存檔寫不進去時，沒關掉前仍然補得回來
@@ -107,10 +108,11 @@ export class GameApi {
   private async conn(): Promise<any> {
     if (this.signedOut) throw new ApiError('登入已失效', 401, 'unauthorized');
     if (!this.ws) {
-      const { FoxWS } = client();
+      const { FoxWS } = client(), serverKey = SERVER_KEY || await this.devKey();
+      this.myToken = storage.getItem(TOKEN_KEY) || null;
       this.ws = new FoxWS({
-        url: this.base, serverKey: SERVER_KEY || await this.devKey(), token: storage.getItem(TOKEN_KEY) || null,
-        onToken: (t: string | null) => { if (t) storage.setItem(TOKEN_KEY, t); else storage.removeItem(TOKEN_KEY); },
+        url: this.base, serverKey, token: this.myToken,
+        onToken: (t: string | null) => this.setToken(t),
         onState: (st: string, info: any) => {
           if (st === 'ready') { this.frozen = false; this.acct = info.player && info.player.id != null ? info.player.id : null; this.resumePending(); }
           else if (st === 'closed') { this.cut = true; if (info.error) { this.checkAccount(info.error); this.stopped(info); } }
@@ -142,11 +144,18 @@ export class GameApi {
     await this.resumePending();
     return c.player;
   }
+  /** 存下或刪除（t＝null）權杖。別的分頁可能已經換了帳號，所以只有存檔裡還是這條連線自己的權杖時才動它 */
+  private setToken(t: string | null) {
+    const now = storage.getItem(TOKEN_KEY) || null, mine = now === this.myToken || (t && !now);
+    this.myToken = t;
+    if (!mine) return;
+    if (t) storage.setItem(TOKEN_KEY, t); else storage.removeItem(TOKEN_KEY);
+  }
   /** 登入失效：丟掉權杖、關掉連線並通知畫面（只通知一次）；重新整理後才能再玩 */
   private checkAccount(e: any) {
     if (!e || e.code !== 'unauthorized' || this.signedOut) return;
     this.signedOut = true;
-    storage.removeItem(TOKEN_KEY);
+    this.setToken(null);
     clearTimeout(this.timer);
     try { this.ws.close(); } catch (x) { /* 已關閉 */ }
     this.onPending({ kind: 'signedOut', bet: 0 });
@@ -204,8 +213,8 @@ export class GameApi {
     clearTimeout(this.timer);
     if (this.spinning || !this.ws || this.ws.state !== 'ready') return Promise.resolve();
     const p = this.readPend();
-    this.owed = !!p;
-    if (!p) { this.tries = this.retryAt = 0; return Promise.resolve(); }
+    this.owed = !!p || this.owed;   // 沒有注單但還鎖著：別的分頁已經處理掉，只要同步餘額就能解鎖
+    if (!this.owed) { this.tries = this.retryAt = 0; return Promise.resolve(); }
     const left = Math.min(30000, this.retryAt - Date.now());
     if (left > 0) { this.timer = setTimeout(() => this.resumePending(), left); return Promise.resolve(); }   // 剛失敗過：重連也要等，連線反覆中斷時才不會一直重送
     this.resuming = this.settle(p, this.acct).catch((e): null => { this.checkAccount(e); return null; })   // 登入失效：注單留著，同一個帳號重新登入後再處理
@@ -221,11 +230,11 @@ export class GameApi {
     return this.resuming;
   }
 
-  /** 處理一筆待補注單；回傳 null＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
-  private async settle(p: Pending, acct: any): Promise<PendingEvent | null> {
+  /** 處理一筆待補注單（p＝null：別的分頁已處理，只同步餘額）；回傳 null＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
+  private async settle(p: Pending | null, acct: any): Promise<PendingEvent | null> {
     let r: any = null, err: any = null, balance: number | null = null;
-    const expired = !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
-    if (expired) {   // 過期不重送；若當時已結算，伺服器的餘額已經包含它，所以只要重新同步
+    const expired = !!p && !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
+    if (!p || expired) {   // 過期不重送；若當時已結算，伺服器的餘額已經包含它，所以只要重新同步
       balance = await this.freshBalance();
       if (balance === null) return null;
     } else {
@@ -241,9 +250,10 @@ export class GameApi {
       if (balance === null) return null;
     }
     if (acct !== this.acct) return null;
-    this.clearPend(acct, p.betId);
+    if (p) this.clearPend(acct, p.betId);
     if (this.ws.player) this.ws.player.balance = balance;
     this.owed = false;
+    if (!p) return { kind: 'synced', bet: 0, balance };
     const base = { bet: p.bet, balance };
     if (expired) return { kind: 'expired', ...base };
     return r ? { kind: 'settled', win: r.win, ...base } : { kind: 'rejected', message: err.message, ...base };

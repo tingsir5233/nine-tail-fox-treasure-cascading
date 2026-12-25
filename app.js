@@ -448,6 +448,15 @@
   function canPlay() { return !ONLINE || (S.net === 'ready' && !S.gameOff && !S.owed); }
   const PEND_KEY = 'foxslot-pending-' + GAME;
   const TOKEN_KEY = 'foxslot-token';
+  /* 同一個瀏覽器的分頁共用登入權杖。別的分頁可能已經換了帳號，所以只有存檔裡還是這一頁自己的權杖時才改寫或刪除 */
+  let myToken = null;
+  function readToken() { try { return localStorage.getItem(TOKEN_KEY); } catch (e) { return null; } }
+  function setToken(t) {   // t＝null 代表刪除
+    const now = readToken(), mine = now === myToken || (t && !now);
+    myToken = t;
+    if (!mine) return;
+    try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 無痕模式 */ }
+  }
   let net = null;
   // 舊版的待補注單沒記帳號，無法確認是誰的，不能重送（若已結算，伺服器的餘額和紀錄本來就包含它）
   if (ONLINE) { try { localStorage.removeItem(PEND_KEY); } catch (e) { /* ignore */ } }
@@ -490,9 +499,11 @@
     if (!S.frozen) netNotice('連線中…');   // 帳號停用時會定時重試，畫面維持顯示停用原因
     const { FoxWS } = window.FoxWSClient;
     if (net) { try { net.close(); } catch (e) { /* 舊連線已關 */ } }   // 重試前關掉上一條，免得它在背景用舊權杖一直重連
+    const serverKey = await serverKeyFor(NETCFG.url).catch(() => '');
+    myToken = readToken();
     const conn = new FoxWS({
-      url: NETCFG.url, serverKey: await serverKeyFor(NETCFG.url).catch(() => ''), token: (() => { try { return localStorage.getItem(TOKEN_KEY); } catch (e) { return null; } })(),
-      onToken: t => { if (net !== conn) return; try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 無痕模式 */ } },
+      url: NETCFG.url, serverKey, token: myToken,
+      onToken: t => { if (net === conn) setToken(t); },
       onState: (st, info) => {
         if (net !== conn) return;   // 已被新連線取代：舊連線較晚的事件不能影響畫面
         if (st === 'ready') {
@@ -520,7 +531,7 @@
     } catch (e) {
       if (e.code === 'bad_request' && net.token && !S.tokReset) {   // 存的權杖壞掉（被改過、截斷）：丟掉它，改用訪客重新連線
         S.tokReset = true;
-        try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ }
+        setToken(null);
         netNotice('登入資料損壞，改用訪客重新連線…');
         S.net = 'down'; ui();
         onlineLater(800);
@@ -573,8 +584,9 @@
     clearTimeout(resumeTimer);
     if (resuming || S.busy || S.net !== 'ready') return;   // busy：這局的請求還在等，由 onlineSpin 處理
     const p = readPend();
-    S.owed = !!p; ui();
-    if (!p) { resumeTries = resumeAt = 0; return; }
+    const other = !p && S.owed;   // 這一頁在等的注單，別的分頁已經處理掉：只要同步餘額就能解鎖
+    S.owed = !!p || other; ui();
+    if (!S.owed) { resumeTries = resumeAt = 0; return; }
     netNotice('正在確認上一局結果，完成後才能旋轉…');
     const left = Math.min(30000, resumeAt - Date.now());
     if (left > 0) { resumeTimer = setTimeout(resumePending, left); return; }   // 剛失敗過：重連也要等，連線反覆中斷時才不會一直重送
@@ -586,11 +598,11 @@
     if (!done) { retryResume(); return; }
     resumeTries = resumeAt = 0;
   }
-  /** 處理一筆待補注單；回傳 false＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
+  /** 處理一筆待補注單（p＝null：別的分頁已處理，只同步餘額）；回傳 false＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
   async function settle(p, acct) {
     let r = null, err = null, bal = null;
-    const expired = !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
-    if (expired) {   // 過期不重送；若當時已結算，伺服器的餘額和紀錄已經包含它，所以只要重新同步
+    const expired = !!p && !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
+    if (!p || expired) {   // 過期不重送；若當時已結算，伺服器的餘額和紀錄已經包含它，所以只要重新同步
       bal = await freshBalance();
       if (bal === null) return false;
     } else {
@@ -605,12 +617,13 @@
       if (bal === null) return false;
     }
     if (acct !== S.acct) return false;
-    clearPend(acct, p.betId);
+    if (p) clearPend(acct, p.betId);
     S.bal = bal;
     if (err) await onRejected(err);
     await syncHistory();
     S.owed = false; ui();
-    if (expired) netNotice(`上一局（投注 ${fmt(p.bet)}）超過 ${fmt(PEND_TTL_MS / 60000)} 分鐘未確認，不再重送；餘額與紀錄已同步`, null, 5000);
+    if (!p) netNotice('上一局已在另一個分頁確認，餘額已同步', 'ok', 4000);
+    else if (expired) netNotice(`上一局（投注 ${fmt(p.bet)}）超過 ${fmt(PEND_TTL_MS / 60000)} 分鐘未確認，不再重送；餘額與紀錄已同步`, null, 5000);
     else if (r) netNotice(`上一局已結算：投注 ${fmt(p.bet)}，贏分 ${fmt(r.win)}`, 'ok', 4000);
     else netNotice(`上一局沒有成立：${err.message}`, null, 4000);
     return true;
@@ -646,7 +659,7 @@
     if (e.code === 'bet_limit') await syncConfig();
   }
   function signedOut() {
-    try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ }
+    setToken(null);
     netNotice('登入已失效，請重新整理頁面');
   }
 

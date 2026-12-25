@@ -4,6 +4,7 @@
  *   9 過期又登入失效   10 存檔寫不進去時同一頁仍會補
  *   11／12 查餘額時後台剛好失敗，不能丟掉登入權杖
  *   14 連線反覆中斷時補單遵守重試間隔   15 帳號停用時顯示原因，解除後自動恢復   16 斷線後才發現停用，注單保留
+ *   17 同瀏覽器換帳號後，舊分頁不刪新帳號的登入   18 注單已在另一個分頁補完，這一頁同步後解鎖
  *   13 被取代的舊連線較晚關閉，不影響目前的連線
  * 需要「補單進行中」的檢查用 hold() 擋住伺服器回應，不靠固定毫秒。
  * 用法：node pending-bet.mjs（PW_EXECUTABLE 可指定瀏覽器） */
@@ -204,6 +205,21 @@ const CASES = {
     h.w.frozen = true; await h.spin(); const p = await h.pend();
     ok(p, '注單被刪'); ok(/帳號已停用/.test(await h.notice()), '沒有顯示停用原因');
     h.w.frozen = false; ok(await h.unlocked(), '解除後沒有補回'); ok(p && h.w.rounds.has('A:' + p.betId) && h.w.rounds.size === 1, '沒有以同一個 betId 補回');
+  },
+  async '17 同瀏覽器換帳號後，舊分頁登入失效不刪新帳號的權杖'(h, ok) {
+    const token = v => h.page.evaluate(x => { if (x) localStorage.setItem('foxslot-token', x); return localStorage.getItem('foxslot-token'); }, v);
+    await token('B'); h.w.mode = 'unauthorized'; await h.spin();
+    ok(await until(async () => /重新整理/.test(await h.notice())), '沒有提示'); ok(await token() === 'B', '旋轉時 B 的權杖被刪');
+    await token('A'); h.w.mode = 'ok'; await h.load(); await h.unlocked(); await token('B');
+    await h.page.evaluate(() => { __net.o.onToken('G'); __net.o.onState('closed', { willRetry: false, error: Object.assign(new Error('x'), { code: 'unauthorized' }) }); });
+    ok(await token() === 'B', '重連時 B 的權杖被蓋掉或刪掉');
+    await h.load(); ok(await h.unlocked(), 'B 不能玩'); await h.spin(); ok(h.w.log.at(-1).tk === 'B', '重新整理後不是 B');
+  },
+  async '18 注單已在另一個分頁補完，這一頁同步餘額並解鎖'(h, ok) {
+    const id = await lose(h, 'backend_unavailable');
+    const b = await h.ctx.newPage(); h.w.mode = 'ok'; await b.goto(base);
+    ok(await h.unlocked(), '沒有解鎖'); ok(id && !(await h.pend()) && h.w.rounds.size === 1, '注單沒清掉或重複下注');
+    ok(await h.bal() === h.w.bal.A, '餘額與伺服器不同'); ok(!/正在確認/.test(await h.notice()), '提示沒有消失'); await b.close();
   },
   async '12 過期後查餘額剛好失敗：不丟登入權杖，自動恢復'(h, ok) { await authHiccup(h, ok, true); },
 };
