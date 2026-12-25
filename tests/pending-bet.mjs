@@ -3,6 +3,7 @@
  *   4 重整後不能搶在補單前轉   5 過期不重送   6 確定沒成立的注單會刪除   7 補回時用最新餘額   8 登入失效不無限重試
  *   9 過期又登入失效   10 存檔寫不進去時同一頁仍會補
  *   11／12 查餘額時後台剛好失敗，不能丟掉登入權杖
+ *   13 被取代的舊連線較晚關閉，不影響目前的連線
  * 需要「補單進行中」的檢查用 hold() 擋住伺服器回應，不靠固定毫秒。
  * 用法：node pending-bet.mjs（PW_EXECUTABLE 可指定瀏覽器） */
 import { createRequire } from 'module';
@@ -18,9 +19,10 @@ const E = globalThis.SlotEngine;
 
 // 假的 FoxWS：帳號編號＝權杖（正式伺服器一定會在 player.id 回傳帳號編號）
 const FAKE = `window.FoxWSClient={newBetId:()=>'bet-'+Math.random().toString(36).slice(2,10),
- FoxWS:class{constructor(o){this.o=o;this.token=o.token;window.__net=this;
+ FoxWS:class{constructor(o){this.o=o;this.token=o.token;(window.__nets=window.__nets||[]).push(this);window.__net=this;
    this.ws={close:()=>{this.o.onState('closed',{willRetry:true});setTimeout(()=>this.connect(),100)}}}   // 真的 foxws.js：連線關掉後會自動重連並重新驗證
-  async connect(){const r=await __srv('hello',{},this.token);this.o.onState('ready',r)}
+  async connect(){if(window.__nets.length===1&&localStorage.getItem('first-fails')){const e=new Error('x');e.code='network';throw e}
+   const r=await __srv('hello',{},this.token);this.o.onState('ready',r)}
   async request(op,d){const r=await __srv(op,d,this.token);if(r&&r.err){const e=new Error(r.err);e.code=r.err;e.data={};throw e}return r}}};`;
 
 const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html; charset=utf-8' };
@@ -169,6 +171,12 @@ const CASES = {
     ok(h.w.rounds.size === 1 && h.w.log.length > 1, '沒有以同一個 betId 重送'); ok(await h.bal() === h.w.bal.A, '餘額與伺服器不同');
   },
   async '11 補回後查餘額剛好失敗：不丟登入權杖，自動恢復'(h, ok) { await authHiccup(h, ok, false); },
+  async '13 舊連線較晚關閉，不會把已連上的頁面鎖成離線'(h, ok) {
+    await h.page.evaluate(() => localStorage.setItem('first-fails', '1')); await h.load();
+    ok(await h.unlocked(), '重試後沒有連上');
+    await h.page.evaluate(() => __nets[0].o.onState('closed', { willRetry: false }));
+    ok(!(await h.locked()) && !/已離線/.test(await h.notice()), '被舊連線鎖成離線');
+  },
   async '12 過期後查餘額剛好失敗：不丟登入權杖，自動恢復'(h, ok) { await authHiccup(h, ok, true); },
 };
 async function authHiccup(h, ok, expired) {

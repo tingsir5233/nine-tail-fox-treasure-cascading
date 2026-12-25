@@ -58,7 +58,9 @@ export class GameApi {
   game = '';
   /** 有一注還沒確認結果：補完才能再轉 */
   owed = false;
-  /** 待補注單處理完時呼叫（可能在背景重連後發生） */
+  /** 登入已失效：要重新整理才能再玩 */
+  signedOut = false;
+  /** 待補注單處理完或登入失效時呼叫（可能在背景重連後發生） */
   onPending: (ev: PendingEvent) => void = () => { /* 由 SlotBase 設定 */ };
   private ws: any = null;
   private acct: any = null;        // 目前連線的帳號編號（伺服器給的 player.id）
@@ -70,12 +72,18 @@ export class GameApi {
   private held: (Pending & { acct: any }) | null = null;   // 同一筆也留在記憶體：存檔寫不進去時，沒關掉前仍然補得回來
 
   constructor() {
+    let param: string | null = null, page = '';
     try {
       const loc = (globalThis as any).location;
       const m = loc && /[?&]ws=([^&]*)/.exec(loc.search || '');
-      if (m) storage.setItem(WS_KEY, decodeURIComponent(m[1]));
+      if (m) param = decodeURIComponent(m[1]);
+      page = loc && /^https?:$/.test(loc.protocol) ? loc.hostname : '';
     } catch (e) { /* 原生平台沒有 location */ }
-    const saved = storage.getItem(WS_KEY);
+    // ?ws= 只有本機開發會記住。正式網站若也記住，玩家點一次惡意連結，之後每次都會連到（或連不上）那個網址
+    const dev = !page || /^(localhost|127\.0\.0\.1)$/.test(page);
+    if (!dev) storage.removeItem(WS_KEY);
+    else if (param !== null) storage.setItem(WS_KEY, param);
+    const saved = param !== null ? param : storage.getItem(WS_KEY);
     storage.removeItem(PEND_KEY);   // 舊版的待補注單沒記帳號，無法確認是誰的，不能重送
     this.base = (saved !== null && saved !== undefined ? saved : GameApi.defaultUrl()).trim();
   }
@@ -94,6 +102,7 @@ export class GameApi {
   }
 
   private async conn(): Promise<any> {
+    if (this.signedOut) throw new ApiError('登入已失效', 401, 'unauthorized');
     if (!this.ws) {
       const { FoxWS } = client();
       this.ws = new FoxWS({
@@ -101,16 +110,17 @@ export class GameApi {
         onToken: (t: string | null) => { if (t) storage.setItem(TOKEN_KEY, t); else storage.removeItem(TOKEN_KEY); },
         onState: (st: string, info: any) => {
           if (st === 'ready') { this.acct = info.player && info.player.id != null ? info.player.id : null; this.resumePending(); }
-          else if (st === 'closed') this.cut = true;
+          else if (st === 'closed') { this.cut = true; if (info.error) this.checkAccount(info.error); }
         },
       });
     }
-    try { await this.ws.connect(); } catch (e) { throw toApiError(e); }
+    try { await this.ws.connect(); } catch (e) { this.checkAccount(e); throw toApiError(e); }
     return this.ws;
   }
 
   /** 開發用：沒有釘選公鑰時向同一台閘道取（正式環境請填 SERVER_KEY） */
   private async devKey(): Promise<string> {
+    if (!client().isLocalDev(this.base)) return '';   // 只有本機開發可以；其他情況沒有公鑰就不連線（foxws.js 會拒絕）
     try {
       const url = this.base.replace(/^ws/, 'http').replace(/\/ws\/?$/, '/ws-key');
       const r = await fetch(url);
@@ -120,7 +130,7 @@ export class GameApi {
 
   private async call(op: string, body: any = {}, opts?: any): Promise<any> {
     const c = await this.conn();
-    try { return await c.request(op, body, opts); } catch (e) { throw toApiError(e); }
+    try { return await c.request(op, body, opts); } catch (e) { this.checkAccount(e); throw toApiError(e); }
   }
 
   /** 取得（或第一次建立）訪客帳號；也會補回上次中斷的那一注（補不回時 owed 維持 true，之後自動再試） */
@@ -128,6 +138,15 @@ export class GameApi {
     const c = await this.conn();
     await this.resumePending();
     return c.player;
+  }
+  /** 登入失效：丟掉權杖、關掉連線並通知畫面（只通知一次）；重新整理後才能再玩 */
+  private checkAccount(e: any) {
+    if (!e || e.code !== 'unauthorized' || this.signedOut) return;
+    this.signedOut = true;
+    storage.removeItem(TOKEN_KEY);
+    clearTimeout(this.timer);
+    try { this.ws.close(); } catch (x) { /* 已關閉 */ }
+    this.onPending({ kind: 'signedOut', bet: 0 });
   }
   /** 每注帶唯一 betId；斷線時等重連後以同一個 betId 重送，伺服器只扣一次款 */
   async spin(game: string, bet: number): Promise<SpinResult> {
@@ -147,6 +166,7 @@ export class GameApi {
     } catch (e) {
       if (REJECTED.includes(e.code) || (REFUSED.includes(e.code) && !this.cut)) this.clearPend(acct, betId);
       else this.owed = true;
+      this.checkAccount(e);
       throw toApiError(e);
     } finally { this.spinning = false; }
   }
@@ -173,11 +193,11 @@ export class GameApi {
     const p = this.readPend();
     this.owed = !!p;
     if (!p) { this.tries = 0; return Promise.resolve(); }
-    this.resuming = this.settle(p, this.acct).catch((e): PendingEvent | null => (e && e.code === 'unauthorized' ? { kind: 'signedOut', bet: p.bet } : null))   // 登入失效：注單留著並維持鎖定，同一個帳號重新登入後再處理
+    this.resuming = this.settle(p, this.acct).catch((e): null => { this.checkAccount(e); return null; })   // 登入失效：注單留著，同一個帳號重新登入後再處理
       .then(ev => {
       this.resuming = null;
       if (ev) { this.tries = 0; this.onPending(ev); }
-      else this.timer = setTimeout(() => this.resumePending(), Math.min(30000, 2000 * Math.pow(2, this.tries++)));   // 2 秒起、最多 30 秒一次
+      else if (!this.signedOut) this.timer = setTimeout(() => this.resumePending(), Math.min(30000, 2000 * Math.pow(2, this.tries++)));   // 2 秒起、最多 30 秒一次
     });
     return this.resuming;
   }

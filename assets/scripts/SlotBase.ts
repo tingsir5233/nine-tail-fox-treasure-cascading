@@ -243,17 +243,20 @@ export class SlotBase extends Component {
     this.api.game = this.def.gameId;
     this.api.onPending = ev => this.pendingDone(ev);
     S.busy = true; this.ui();
+    let why = '連不到伺服器，點數只存在本機';
     try {
       const p = await this.api.session();
       this.online = true;
       S.bal = p.balance;
     } catch (e) {
       this.online = false;
+      if (['frozen', 'no_server_key'].includes(e.code)) why = e.message;
       S.bal = this.localBal;
     }
+    if (this.api.signedOut) { S.busy = false; this.ui(); return; }   // pendingDone 已提示
     const closed = this.online ? await this.loadGameConfig() : '';
     S.busy = false; this.ui();
-    if (!this.online) this.banner('離線示範模式', '連不到伺服器，點數只存在本機', 1800);
+    if (!this.online) this.banner('離線示範模式', why, 1800);
     else if (closed) this.banner('遊戲維護中', closed, 2400);
   }
 
@@ -285,14 +288,16 @@ export class SlotBase extends Component {
     if (ev.kind === 'settled') this.banner('上一局已結算', `投注 ${fmt(ev.bet)}，贏分 ${fmt(ev.win || 0)}`, 2000);
     else if (ev.kind === 'expired') this.banner('上一局未確認', `超過 ${fmt(PEND_TTL_MS / 60000)} 分鐘，不再重送；餘額已同步`, 2400);
     else if (ev.kind === 'rejected') this.banner('上一局沒有成立', ev.message || '', 2000);
-    else this.banner('登入已失效', '請重新整理頁面', 2400);
+    else this.signedOutNotice();
   }
+
+  private signedOutNotice() { return this.banner('登入已失效', '請重新整理頁面後再玩', 2400); }
 
   /** 伺服器拒絕或連線失敗：同步餘額並提示 */
   private async netError(e: any) {
     const err = e as ApiError;
     if (err && err.data && typeof err.data.balance === 'number') this.S.bal = err.data.balance;
-    if (err && err.status === 401) { await this.connect(); return; } // 權杖失效：重新連線
+    if (this.api.signedOut) { this.ui(); return; }   // 登入失效：pendingDone 已提示
     const unsure = this.owed;   // 結果不明：先補一次
     if (err && (err.status === 0 || unsure)) {
       try { const p = await this.api.session(); if (!this.owed) this.S.bal = p.balance; } catch (e2) { /* 仍連不上 */ }
@@ -308,6 +313,7 @@ export class SlotBase extends Component {
   private async resetBalance() {
     const S = this.S;
     if (S.busy) return;
+    if (this.api.signedOut) { this.signedOutNotice(); return; }
     if (this.online) {
       S.busy = true; this.ui();
       try { S.bal = (await this.api.reset()).balance; } catch (e) { S.busy = false; await this.netError(e); }
@@ -567,19 +573,20 @@ export class SlotBase extends Component {
     this.betLabel.string = fmt(b);
     this.betMinus.disabled = S.busy || S.bi <= this.betLo;
     this.betPlus.disabled = S.busy || S.bi >= this.betHi;
-    this.spinBtn.disabled = S.busy || S.bal < b || this.owed;
+    this.spinBtn.disabled = S.busy || (!this.api.signedOut && (S.bal < b || this.owed));   // 登入失效時保持可按，按了會再提示一次
     const running = S.autoOn && !S.stop;
     this.autoBtn.on = running;
     this.autoBtn.fg = running ? C.dark : C.ink;
     this.autoBadge.active = running;
     if (running) this.autoBadgeLabel.string = S.auto === Infinity ? '∞' : String(S.auto + (S.busy ? 1 : 0));
-    this.autoBtn.disabled = S.autoOn ? false : (S.busy || S.bal < b || this.owed);
+    this.autoBtn.disabled = S.autoOn ? false : (S.busy || this.api.signedOut || S.bal < b || this.owed);
     this.turboBtn.on = S.turbo;
   }
 
   /* ================= 播放一局 ================= */
   async play() {
     const S = this.S;
+    if (this.api.signedOut && !S.busy) { S.stop = true; this.signedOutNotice(); return; }
     if (S.busy || S.bal < this.bet() || this.owed) return;
     S.busy = true;
     const B = this.bet();

@@ -22,9 +22,11 @@ function world(t) {
   globalThis.fetch = async () => ({ json: async () => ({ spki: 'x' }) });
   globalThis.FoxWSClient = {
     newBetId: () => `bet-${++n}`,
+    isLocalDev: u => /^ws:\/\/(fake|127\.0\.0\.1)/.test(u),
     FoxWS: class {
       constructor(o) { this.o = o; this.token = o.token; this.state = 'idle'; w.net = this; this.ws = { close: () => { this.down(); setTimeout(() => this.up(), 20); } }; }   // 真的 foxws.js：連線關掉後會自動重連
-      async connect() { if (this.state !== 'ready') this.up(); }
+      async connect() { if (w.authError) throw Object.assign(new Error(w.authError), { code: w.authError, data: {} }); if (this.state !== 'ready') this.up(); }
+      close() { w.closed = true; this.state = 'closed'; }
       up() { w.wiped = false; this.state = 'ready'; this.player = { id: this.token, balance: w.bal[this.token] }; this.o.onState('ready', { player: this.player }); }
       down() { this.state = 'closed'; this.o.onState('closed', { willRetry: true }); }
       async request(op, d) {
@@ -133,4 +135,25 @@ test('Cocos：瀏覽器停用儲存空間（讀、寫、刪都丟例外）仍能
   const sys = globalThis.__ccSys, ls = sys.localStorage, no = () => { throw new Error('SecurityError'); };
   t.after(() => { sys.localStorage = ls; }); sys.localStorage = { getItem: no, setItem: no, removeItem: no };
   const { a } = await open(); await a.spin('cascading', 10); assert.equal(a.owed, false);
+});
+
+test('Cocos：旋轉時登入失效，通知一次、丟掉權杖、關掉連線，之後不再送出', async t => {
+  const { w, open } = world(t); const { a } = await open();
+  w.mode = 'unauthorized'; await assert.rejects(a.spin('cascading', 10)); await assert.rejects(a.spin('cascading', 10), e => e.code === 'unauthorized'); await assert.rejects(a.session());
+  assert.ok(a.signedOut && w.closed); assert.equal(w.events.filter(e => e.kind === 'signedOut').length, 1);
+  assert.equal(mem.get('foxslot-token'), undefined); assert.equal(w.log.length, 1);
+});
+
+test('Cocos：重開時權杖已失效，會通知而不是默默離線', async t => {
+  const { w, open } = world(t); w.authError = 'unauthorized';
+  const a = new GameApi(); a.onPending = e => w.events.push(e);
+  await assert.rejects(a.session()); assert.ok(a.signedOut); assert.equal(w.events.length, 1); assert.equal(mem.get('foxslot-token'), undefined);
+});
+
+test('Cocos：正式網站不記住 ?ws=，也清掉以前記住的；本機開發才會記住', t => {
+  world(t); t.after(() => { delete globalThis.location; });
+  const at = (host, search) => { globalThis.location = { protocol: 'https:', hostname: host, host, search }; return new GameApi().base; };
+  assert.equal(at('game.test', '?ws=wss://evil.test/ws'), 'wss://evil.test/ws');   // 這次仍會用，但沒有公鑰或簽章不符都連不上
+  assert.equal(mem.get('foxslot-ws'), undefined); assert.equal(at('game.test', ''), 'wss://game.test/ws');
+  assert.equal(at('localhost', '?ws=ws://127.0.0.1:9/ws'), 'ws://127.0.0.1:9/ws'); assert.equal(at('localhost', ''), 'ws://127.0.0.1:9/ws');
 });

@@ -5,7 +5,8 @@
   "scripts": {
     "test": "node --experimental-transform-types --test foxws.test.js engine.test.js net-pending.test.mjs",
     "ui": "node ui-smoke.mjs",
-    "pending": "node pending-bet.mjs"
+    "pending": "node pending-bet.mjs",
+    "tabs": "node offline-tabs.mjs"
   },
   "devDependencies": { "ws": "^8.18.0", "playwright": "^1.49.0" }
 }

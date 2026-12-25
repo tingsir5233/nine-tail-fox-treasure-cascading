@@ -46,7 +46,7 @@
   };
 
   function load(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
-  function store(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { /* 無痕模式等情況忽略 */ } }
+  function store(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); return true; } catch (e) { return false; /* 無痕模式等情況忽略 */ } }
 
   // 一筆遊戲紀錄的格式；存檔裡格式不對的紀錄直接略過，避免畫面壞掉
   function okRow(r) {
@@ -54,30 +54,75 @@
       typeof r.win === 'number' && isFinite(r.win) && r.win >= 0 && typeof r.note === 'string' && !/[<>&"]/.test(r.note);
   }
   if (ONLINE) STORE_KEY.game += '-online';
+  /* 離線存檔 { bal, bi, hist, pend }。可能同時開好幾個分頁，所以每次都先讀最新的再改。
+   * pend 是已扣注、還沒派彩的一局，帶 id：誰先派就把它移除，之後別的分頁看到不在了就不再派，每局剛好派一次。 */
+  const okBal = v => !!v && typeof v.bal === 'number' && isFinite(v.bal) && v.bal >= 0 && v.bal < 1e12;   // 存檔被改壞（負數、超大數）就當沒有存檔
+  const cents = n => Math.round(n * 100) / 100;
+  function readSave() {
+    const v = load(STORE_KEY.game);
+    if (!okBal(v)) return null;
+    const p = v.pend, ok = p && typeof p.win === 'number' && isFinite(p.win) && p.win >= 0 && okRow(p.row);
+    return { bal: cents(v.bal), bi: v.bi, hist: Array.isArray(v.hist) ? v.hist.filter(okRow).slice(0, HIST_MAX) : [], pend: ok ? p : null };
+  }
+  /** 把存檔裡待派彩的那局派掉（只改傳入的物件）；note 用來覆寫紀錄的說明 */
+  function payPend(v, note) {
+    const p = v.pend;
+    if (!p) return null;
+    v.bal = cents(v.bal + p.win);
+    v.hist = [note ? { ...p.row, note } : p.row, ...v.hist].slice(0, HIST_MAX);
+    v.pend = null;
+    return p;
+  }
   const saved = load(STORE_KEY.game);
   if (ONLINE && saved) S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
-  else if (saved && typeof saved.bal === 'number' && isFinite(saved.bal) && saved.bal >= 0 && saved.bal < 1e12) {   // 存檔被改壞（負數、超大數）就當沒有存檔
-    S.bal = Math.round(saved.bal * 100) / 100;
-    S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
-    if (Array.isArray(saved.hist)) S.hist = saved.hist.filter(okRow).slice(0, HIST_MAX);
-    // 上次在播放中關掉或重整：扣注已存檔，這裡補發該局贏分並補記一筆紀錄
-    const p = saved.pend;
-    if (p && typeof p.win === 'number' && isFinite(p.win) && p.win >= 0 && okRow(p.row)) {
-      S.bal = Math.round((S.bal + p.win) * 100) / 100;
-      S.hist.unshift(p.row); S.hist.length = Math.min(S.hist.length, HIST_MAX);
-      S.resumed = p;
-    }
+  else if (okBal(saved)) {
+    const v = readSave();
+    S.bi = Math.min(BETS.length - 1, Math.max(0, v.bi | 0));
+    S.resumed = payPend(v);   // 上次在播放中關掉或重整：扣注已存檔，這裡補發該局贏分並補記一筆紀錄
+    S.bal = v.bal; S.hist = v.hist;
+    if (S.resumed) store(STORE_KEY.game, { ...v, bi: S.bi });
   }
   // 同一個瀏覽器開了兩個分頁：另一個分頁存檔後，這邊跟著更新餘額與紀錄，避免舊資料蓋掉新結果
   if (!ONLINE) window.addEventListener('storage', e => {
     if (e.key !== STORE_KEY.game || !e.newValue) return;
-    let v; try { v = JSON.parse(e.newValue); } catch (x) { return; }
-    if (!v || typeof v.bal !== 'number' || !isFinite(v.bal) || v.bal < 0 || v.bal >= 1e12) return;
-    S.bal = v.bal;
-    if (Array.isArray(v.hist)) S.hist = v.hist.filter(okRow).slice(0, HIST_MAX);
-    if (!S.busy) { ui(); renderHist(); }
+    const v = readSave();
+    if (!v || S.busy) return;   // 播放中不動畫面上的餘額，派彩時會再讀最新存檔
+    S.bal = v.bal; S.hist = v.hist;
+    ui(); renderHist();
   });
-  function save() { store(STORE_KEY.game, ONLINE ? { bi: S.bi } : { bal: S.bal, bi: S.bi, hist: S.hist, pend: S.pend || null }); }
+  let noStore = false;   // 存檔寫不進去：只照這一頁自己的帳
+  const cur = () => (noStore ? null : readSave()) || { bal: S.bal, hist: S.hist, pend: null };
+  function put(v) {
+    S.bal = v.bal; S.hist = v.hist;
+    noStore = !store(STORE_KEY.game, { bal: v.bal, bi: S.bi, hist: v.hist, pend: v.pend });
+  }
+  /** 存投注選擇；離線模式的餘額與紀錄以最新存檔為準，不蓋掉別的分頁 */
+  function save() {
+    if (ONLINE) store(STORE_KEY.game, { bi: S.bi });
+    else if (S.busy) store(STORE_KEY.game, { ...cur(), pend: S.pend && noStore ? S.pend : cur().pend, bi: S.bi });
+    else put(cur());
+  }
+  /** 離線下注：扣注和本局結果一起存，播放中重整也不會少發贏分。餘額已被別的分頁用掉時回傳 false */
+  function saveBet(B, win, row) {
+    const v = cur();
+    payPend(v, '另一個分頁');   // 別的分頁正在播放的一局先派掉，才空得出位置；那個分頁結束時不會再派
+    const ok = v.bal >= B;
+    if (ok) {
+      v.bal = cents(v.bal - B);
+      v.pend = S.pend = { id: Math.random().toString(36).slice(2) + Date.now().toString(36), win, row };
+    }
+    put(v);
+    return ok;
+  }
+  /** 離線派彩：更新餘額與紀錄並存檔；這局已由別的分頁派過就只同步 */
+  function savePay(win, row) {
+    const mine = { ...S.pend, win, row }, v = cur(), saved = !noStore && !!readSave();
+    S.pend = null;
+    if (saved && (!v.pend || v.pend.id !== mine.id)) { S.bal = v.bal; S.hist = v.hist; return; }
+    v.pend = mine;
+    payPend(v);
+    put(v);
+  }
 
   const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0 });
   const round2 = n => Math.round(n * 100) / 100;
@@ -316,11 +361,10 @@
     if (S.busy || S.bal < bet() || !canPlay()) return;
     S.busy = true;
     const B = bet();
-    S.bal = round2(S.bal - B);
-    if (ONLINE) save();
-    ui();
     let res = null;
     if (ONLINE) {
+      S.bal = round2(S.bal - B);
+      save(); ui();
       actx();
       res = await onlineSpin(B);   // 伺服器決定結果與餘額
       if (!res) { S.busy = false; ui(); if (S.owed) retryResume(); return; }
@@ -329,8 +373,10 @@
     const round = res ? res.round : E.playRound(S.rng, CFG, true);
     if (!res) {   // 單機模式：先記下本局結果，播放中重整也不會少發贏分
       const w0 = round2(round.win * B);
-      S.pend = { win: w0, row: { t: new Date().toLocaleTimeString('zh-TW', { hour12: false }), bet: B, win: w0, note: '重整後補發' } };
-      save();   // 扣注和本局結果一起存
+      const ok = saveBet(B, w0, { t: new Date().toLocaleTimeString('zh-TW', { hour12: false }), bet: B, win: w0, note: '重整後補發' });
+      if (!ok) S.busy = false;
+      ui();
+      if (!ok) { S.stop = true; S.auto = 0; renderHist(); netNotice('餘額已在另一個分頁用掉，請降低投注', null, 3500); return; }
     }
     const ctx = { bet: B, shown: 0 };
     ctx.low = (res ? res.win : round2(round.win * B)) < B;   // 贏回不到投注：照實顯示金額，但不放慶祝效果
@@ -343,16 +389,14 @@
 
     const win = res ? res.win : round2(round.win * B);
     S.lastWin = win; S.lastFree = !!round.freeSpins; S.sessPL = round2((S.sessPL || 0) + win - B);
-    S.pend = null;
-    S.bal = res ? res.balance : round2(S.bal + win);
     const note = [];
     if (round.blessed) note.push('狐仙祝福');
     if (round.freeSpins) note.push(`免費旋轉 ${round.freeSpins} 次（${round.bonusCount} BONUS）`);
     if (round.capped) note.push(`達上限 ${fmt(CFG.cap)}×`);
-    S.hist.unshift({ t: new Date().toLocaleTimeString('zh-TW', { hour12: false }), bet: B, win, note: note.join('、') || '—' });
-    S.hist.length = Math.min(S.hist.length, HIST_MAX);
+    const row = { t: new Date().toLocaleTimeString('zh-TW', { hour12: false }), bet: B, win, note: note.join('、') || '—' };
+    if (res) { S.bal = res.balance; S.hist.unshift(row); S.hist.length = Math.min(S.hist.length, HIST_MAX); save(); }
+    else savePay(win, row);   // 派彩和紀錄一起存
     renderHist();
-    save();   // 派彩和紀錄一起存
     showWin(win, false);
     if (win > 0) flashBal();
     $('fsbar').classList.remove('on');
@@ -366,6 +410,7 @@
     $('board').closest('.scene').classList.remove('winning');
     keepSummary(ctx, B);
     document.querySelectorAll('#board .float').forEach(f => f.remove()); // 回合結束時清掉還在淡出的分數
+    if (!res) { const v = cur(); S.bal = v.bal; S.hist = v.hist; renderHist(); }   // 播放中別的分頁可能也存過檔
     S.busy = false; ui();
     if (S.leave && !S.autoOn) goHome();
   }
@@ -428,7 +473,8 @@
 
   async function serverKeyFor(url) {
     if (NETCFG.serverKey) return NETCFG.serverKey;
-    // 開發用：向同一台閘道取公鑰（正式環境應在 ws-config.js 釘選）
+    // 只有本機開發可以向同一台閘道取公鑰；其他情況沒有釘選公鑰就不連線（foxws.js 會拒絕），否則惡意 ?ws= 連結能冒充閘道取走權杖
+    if (!window.FoxWSClient.isLocalDev(url)) return '';
     const http = url.replace(/^ws/, 'http').replace(/\/ws\/?$/, '/ws-key');
     return (await (await fetch(http)).json()).spki;
   }
@@ -438,10 +484,11 @@
     netNotice('連線中…');
     const { FoxWS } = window.FoxWSClient;
     if (net) { try { net.close(); } catch (e) { /* 舊連線已關 */ } }   // 重試前關掉上一條，免得它在背景用舊權杖一直重連
-    net = new FoxWS({
+    const conn = new FoxWS({
       url: NETCFG.url, serverKey: await serverKeyFor(NETCFG.url).catch(() => ''), token: (() => { try { return localStorage.getItem(TOKEN_KEY); } catch (e) { return null; } })(),
-      onToken: t => { try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 無痕模式 */ } },
+      onToken: t => { if (net !== conn) return; try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 無痕模式 */ } },
       onState: (st, info) => {
+        if (net !== conn) return;   // 已被新連線取代：舊連線較晚的事件不能影響畫面
         if (st === 'ready') {
           S.net = 'ready';
           S.acct = info.player && info.player.id != null ? info.player.id : null;
@@ -450,15 +497,17 @@
           resumePending();   // 第一次連上和每次重連都補；同步鎖住旋轉，補完才開放
         } else if (st === 'closed') {
           S.net = 'down'; S.cut = true;
-          netNotice(!info.willRetry ? '已離線' : S.busy ? '連線中斷，重新連線中…這局以伺服器結果為準，不會重複扣款' : '連線中斷，重新連線中…');
+          if (info.error && info.error.code === 'unauthorized') signedOut();
+          else netNotice(!info.willRetry ? (info.error && info.error.message) || '已離線' : S.busy ? '連線中斷，重新連線中…這局以伺服器結果為準，不會重複扣款' : '連線中斷，重新連線中…');
         } else if (st === 'connecting' && S.net !== 'ready') {
           S.net = 'connecting';
         }
         ui();
       },
     });
+    net = conn;
     try {
-      await net.connect();
+      await conn.connect();
     } catch (e) {
       if (e.code === 'bad_request' && net.token && !S.tokReset) {   // 存的權杖壞掉（被改過、截斷）：丟掉它，改用訪客重新連線
         S.tokReset = true;
@@ -471,10 +520,11 @@
       if (e.code === 'unauthorized' || e.code === 'frozen') {
         try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ }
         netNotice(e.code === 'frozen' ? e.message : '登入已失效，請重新整理頁面');
-      } else if (['network', 'timeout', 'closed', 'protocol'].includes(e.code)) netNotice('無法連線到伺服器，正在重試…');
+      } else if (e.code === 'no_server_key') netNotice(e.message);
+      else if (['network', 'timeout', 'closed', 'disconnected', 'protocol'].includes(e.code)) netNotice('無法連線到伺服器，正在重試…');
       else netNotice(e.message + '（稍後自動重試）');      // 伺服器明確拒絕，例如建立訪客太頻繁、伺服器身分驗證失敗
       S.net = 'down'; ui();
-      if (e.code !== 'unauthorized' && e.code !== 'frozen') setTimeout(goOnline, ['network', 'timeout', 'closed'].includes(e.code) ? 3000 : 30000);
+      if (!['unauthorized', 'frozen', 'no_server_key'].includes(e.code)) setTimeout(goOnline, ['network', 'timeout', 'closed', 'disconnected'].includes(e.code) ? 3000 : 30000);
       return;
     }
     await syncConfig();
@@ -784,7 +834,7 @@
   $('sVol').onchange = () => sfx('win', 2);
   $('resetBal').onclick = async () => {
     if (S.busy) return;
-    if (!ONLINE) { S.bal = START_BALANCE; save(); ui(); flashBal(); return; }
+    if (!ONLINE) { put({ ...cur(), bal: START_BALANCE }); ui(); flashBal(); return; }
     try { S.bal = (await net.request('reset', {})).balance; ui(); flashBal(); } catch (e) { netNotice(e.message, null, 3000); }
   };
   document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('.modal').classList.remove('show'); });
