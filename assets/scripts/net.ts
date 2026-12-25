@@ -16,8 +16,8 @@ const TOKEN_KEY = 'foxslot-token';
 const PEND_KEY = 'foxslot-pending-cocos';
 /** 待補注單有效時間；超過就不再重送。網頁版在 app.js 有同名設定，要一起改 */
 export const PEND_TTL_MS = 10 * 60 * 1000;
-/** 每個帳號各存一筆，換帳號時不會用別人的錢重送，也不會互相覆蓋 */
-const pendKey = (acct: any) => `${PEND_KEY}-${acct}`;
+/** 每個帳號、每款遊戲各存一筆：換帳號時不會用別人的錢重送，三款之間也不會互相覆蓋或補到別款的局 */
+const pendKey = (acct: any, game: string) => `${PEND_KEY}-${acct}-${game}`;
 // 伺服器查過 betId 之後才會回的拒絕：這注確定沒有成立。其他錯誤（逾時、斷線、backend_unavailable、server_error…）都可能已經結算
 const REJECTED = ['insufficient', 'bet_limit', 'game_disabled', 'frozen', 'bet_id_conflict', 'bad_bet', 'bad_game', 'bad_bet_id'];
 // 查 betId 之前就擋下的拒絕：只有這注從沒送出過時，才能確定沒有成立
@@ -48,6 +48,8 @@ function toApiError(e: any): ApiError {
 
 export class GameApi {
   base: string;
+  /** 這一款的後台遊戲代號；連線前由 SlotBase 設定 */
+  game = '';
   /** 有一注還沒確認結果：補完才能再轉 */
   owed = false;
   /** 待補注單處理完時呼叫（可能在背景重連後發生） */
@@ -59,6 +61,7 @@ export class GameApi {
   private resuming: Promise<void> | null = null;
   private timer: any = null;
   private tries = 0;
+  private held: (Pending & { acct: any }) | null = null;   // 同一筆也留在記憶體：存檔寫不進去時，沒關掉前仍然補得回來
 
   constructor() {
     try {
@@ -128,7 +131,8 @@ export class GameApi {
       throw new ApiError('上一局結果還沒確認，請稍候', 0, 'pending');
     }
     const betId = client().newBetId(), acct = this.acct;
-    if (acct != null) sys.localStorage.setItem(pendKey(acct), JSON.stringify({ game, bet, betId, at: Date.now() }));
+    this.held = { acct, game, bet, betId, at: Date.now() };
+    if (acct != null) { try { sys.localStorage.setItem(pendKey(acct, game), JSON.stringify(this.held)); } catch (e) { /* 寫不進去時靠 held */ } }
     this.spinning = true; this.cut = false;
     try {
       const r = await c.request('spin', { game, bet, betId }, { resend: true });
@@ -145,12 +149,14 @@ export class GameApi {
 
   /* ---------- 待補注單（規則與網頁版 app.js 相同） ---------- */
   private readPend(): Pending | null {
-    if (this.acct == null) return null;
-    try { const p = JSON.parse(sys.localStorage.getItem(pendKey(this.acct)) || 'null'); return p && p.betId ? p : null; } catch (e) { return null; }
+    let p: any = null;
+    if (this.acct != null) { try { p = JSON.parse(sys.localStorage.getItem(pendKey(this.acct, this.game)) || 'null'); } catch (e) { /* ignore */ } }
+    return p && p.betId ? p : this.held && this.held.acct === this.acct ? this.held : null;
   }
   /** 只刪自己那一筆（另一個分頁可能已經存了新的） */
   private clearPend(acct: any, betId: string) {
-    try { const k = pendKey(acct), p = JSON.parse(sys.localStorage.getItem(k) || 'null'); if (p && p.betId === betId) sys.localStorage.removeItem(k); } catch (e) { /* ignore */ }
+    if (this.held && this.held.betId === betId) this.held = null;
+    try { const k = pendKey(acct, this.game), p = JSON.parse(sys.localStorage.getItem(k) || 'null'); if (p && p.betId === betId) sys.localStorage.removeItem(k); } catch (e) { /* ignore */ }
   }
 
   /** 用同一個 betId 向伺服器要結果。第一次連上、每次重連、以及失敗後定時都會呼叫；同時只跑一個 */
@@ -161,7 +167,8 @@ export class GameApi {
     const p = this.readPend();
     this.owed = !!p;
     if (!p) { this.tries = 0; return Promise.resolve(); }
-    this.resuming = this.settle(p, this.acct).catch(() => null).then(ev => {
+    this.resuming = this.settle(p, this.acct).catch((e): PendingEvent | null => (e && e.code === 'unauthorized' ? { kind: 'signedOut', bet: p.bet } : null))   // 登入失效：注單留著並維持鎖定，同一個帳號重新登入後再處理
+      .then(ev => {
       this.resuming = null;
       if (ev) { this.tries = 0; this.onPending(ev); }
       else this.timer = setTimeout(() => this.resumePending(), Math.min(30000, 2000 * Math.pow(2, this.tries++)));   // 2 秒起、最多 30 秒一次
@@ -169,7 +176,7 @@ export class GameApi {
     return this.resuming;
   }
 
-  /** 處理一筆待補注單；回傳 null＝還不能確定，稍後再試 */
+  /** 處理一筆待補注單；回傳 null＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
   private async settle(p: Pending, acct: any): Promise<PendingEvent | null> {
     let r: any = null, err: any = null, balance: number | null = null;
     const expired = !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
@@ -180,7 +187,7 @@ export class GameApi {
       // 不用 resend：斷線時直接失敗，重連後會再進來並重新核對帳號
       try { r = await this.ws.request('spin', { game: p.game, bet: p.bet, betId: p.betId }); } catch (e) { err = e; }
       if (acct !== this.acct) return null;
-      if (err && err.code === 'unauthorized') return { kind: 'signedOut', bet: p.bet };   // 注單留著並維持鎖定，同一個帳號重新登入後再處理
+      if (err && err.code === 'unauthorized') throw err;
       if (err && !REJECTED.includes(err.code)) return null;
       // 重送拿到的 balance 是那一局當時的餘額，之後可能又玩過別的遊戲，所以重新查一次
       if (r && !r.replayed) balance = r.balance;
@@ -198,11 +205,16 @@ export class GameApi {
     return r ? { kind: 'settled', win: r.win, ...base } : { kind: 'rejected', message: err.message, ...base };
   }
 
-  /** 向伺服器查目前帳號的最新餘額；查不到回 null */
+  /** 向伺服器查目前帳號的最新餘額；查不到回 null，登入失效丟出 unauthorized。
+   *  先查 history：訪客權杖過期時，直接 auth 會讓後台開一個新訪客，history 則只會被拒絕 */
   private async freshBalance(): Promise<number | null> {
+    const acct = this.acct;
     try {
+      await this.ws.request('history', { game: this.game, limit: 1 });
       const { player } = await this.ws.request('auth', { token: this.ws.token });
-      return player && player.id === this.acct ? player.balance : null;
-    } catch (e) { return null; }
+      if (!player || acct !== this.acct) return null;
+      if ((player.id ?? null) !== acct) throw Object.assign(new Error('登入已失效'), { code: 'unauthorized' });
+      return player.balance;
+    } catch (e) { if (e.code === 'unauthorized') throw e; return null; }
   }
 }

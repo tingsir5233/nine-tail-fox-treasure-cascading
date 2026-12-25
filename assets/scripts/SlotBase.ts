@@ -240,6 +240,7 @@ export class SlotBase extends Component {
   private async connect() {
     if (!this.api.enabled) return;
     const S = this.S;
+    this.api.game = this.def.gameId;
     this.api.onPending = ev => this.pendingDone(ev);
     S.busy = true; this.ui();
     try {

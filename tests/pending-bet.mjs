@@ -1,6 +1,8 @@
 /* 網頁版「待補注單」測試：用假伺服器（取代 foxws.js 的 FoxWS）跑真的 app.js，檢查
  *   對照 同帳號重整會補單   1 換帳號不重送   2 後台逾時保留注單，恢復後自動補回   3 重連後自動補單，補完才能轉
  *   4 重整後不能搶在補單前轉   5 過期不重送   6 確定沒成立的注單會刪除   7 補回時用最新餘額   8 登入失效不無限重試
+ *   9 過期又登入失效   10 存檔寫不進去時同一頁仍會補
+ * 需要「補單進行中」的檢查用 hold() 擋住伺服器回應，不靠固定毫秒。
  * 用法：node pending-bet.mjs（PW_EXECUTABLE 可指定瀏覽器） */
 import { createRequire } from 'module';
 import http from 'http';
@@ -33,6 +35,7 @@ const srv = http.createServer((q, s) => {
 await new Promise(r => srv.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${srv.address().port}/`;
 const wait = ms => new Promise(r => setTimeout(r, ms));
+const until = async (fn, ms = 20000) => { for (const end = Date.now() + ms; Date.now() < end; await wait(20)) if (await fn()) return true; return false; };
 const round2 = x => Math.round(x * 100) / 100;
 
 const browser = await chromium.launch(process.env.PW_EXECUTABLE ? { executablePath: process.env.PW_EXECUTABLE, args: ['--no-sandbox'] } : {});
@@ -40,16 +43,18 @@ const fails = [];
 
 /** mode：ok／not-received（沒送到）／backend_unavailable（已結算但沒收到結果）／其他字串（查 betId 後拒絕，回該錯誤碼） */
 async function world() {
-  const w = { bal: { A: 1000, B: 1000 }, rounds: new Map(), log: [], mode: 'ok', cfgDelay: 0, spinDelay: 0 };
+  const w = { bal: { A: 1000, B: 1000 }, rounds: new Map(), log: [], mode: 'ok', gate: null, cfgGate: null, expired: false, guests: 0 };
   const ctx = await browser.newContext();
   await ctx.exposeFunction('__srv', async (op, d, tk) => {
+    if (op === 'auth' && w.expired) { w.guests++; return { player: { id: 'G' + w.guests, balance: 100000 }, token: 'G' + w.guests }; }   // 後台：訪客權杖過期會開新訪客
+    if (w.expired && (op === 'spin' || op === 'history')) return { err: 'unauthorized' };
     if (op === 'auth') return { player: { id: tk, balance: w.bal[tk] ?? 1000 } };
-    if (op === 'config') { await wait(w.cfgDelay); return { games: [] }; }
+    if (op === 'config') { await w.cfgGate; return { games: [] }; }
     if (op === 'history') return { rounds: [] };
     if (op !== 'spin') return {};
     w.log.push({ tk, betId: d.betId });
     const mode = w.mode;
-    await wait(w.spinDelay);
+    await w.gate;
     if (mode === 'not-received') return { err: 'timeout' };
     const key = tk + ':' + d.betId;
     if (w.rounds.has(key)) return mode === 'backend_unavailable' ? { err: mode } : { ...w.rounds.get(key), replayed: true };
@@ -72,9 +77,11 @@ async function world() {
     load: async () => { await page.reload(); await page.click('#turbo'); },
     // 等「這局結束」（busy 樣式消失），不是等按鈕可按：待補注單沒補完前按鈕本來就該鎖住
     spin: async () => { await page.click('#spin'); await wait(100); await page.waitForFunction(() => !document.getElementById('spin').classList.contains('busy'), null, { timeout: 90000 }); },
-    unlocked: () => page.waitForFunction(() => !document.getElementById('spin').disabled, null, { timeout: 15000 }).then(() => true, () => false),
+    unlocked: () => page.waitForFunction(() => !document.getElementById('spin').disabled, null, { timeout: 40000 }).then(() => true, () => false),
     drop: () => page.evaluate(() => __net.o.onState('closed', { willRetry: true })),
     reconnect: () => page.evaluate(b => __net.o.onState('ready', { player: { id: __net.token, balance: b } }), w.bal.A),
+    /** 擋住某類回應直到呼叫回傳的函式 */
+    hold: k => { let go; w[k] = new Promise(r => { go = r; }); return () => { w[k] = null; go(); }; },
     sent: id => w.log.filter(x => x.betId === id).length,
   };
   await h.load(); await h.unlocked();
@@ -109,14 +116,15 @@ const CASES = {
   },
   async '3 重連後自動補單，補完才能轉'(h, ok) {
     const id = await lose(h, 'not-received'); await h.drop(); const n = h.sent(id);
-    h.w.mode = 'ok'; h.w.spinDelay = 600; await h.reconnect(); await wait(200);
-    ok(h.sent(id) === n + 1, '重連後沒有重送'); ok(await h.locked(), '補完前可以旋轉');
+    h.w.mode = 'ok'; const go = h.hold('gate'); await h.reconnect();
+    ok(await until(() => h.sent(id) === n + 1), '重連後沒有重送'); ok(await h.locked(), '補完前可以旋轉'); go();
     ok(await h.unlocked(), '補完沒有開放'); ok(h.w.rounds.has('A:' + id), '舊注單沒有成立');
-    h.w.spinDelay = 0; await h.spin(); ok(h.w.rounds.size === 2, '（3b）再轉一局後注單數不對');
+    await h.spin(); ok(h.w.rounds.size === 2, '（3b）再轉一局後注單數不對');
   },
   async '4 重整後不能搶在補單前轉'(h, ok) {
-    const id = await lose(h, 'not-received'); h.w.mode = 'ok'; h.w.cfgDelay = 2000; h.w.spinDelay = 800; const n = h.sent(id);
-    await h.load(); await wait(300); ok(await h.locked(), '補完前可以旋轉');
+    const id = await lose(h, 'not-received'); h.w.mode = 'ok'; const n = h.sent(id), goCfg = h.hold('cfgGate'), go = h.hold('gate');
+    await h.load(); ok(await until(() => h.sent(id) === n + 1), '設定還沒回來時沒有先補單');
+    ok(await h.locked(), '補完前可以旋轉'); go(); goCfg();
     ok(await h.unlocked(), '補完沒有開放'); ok(h.sent(id) === n + 1 && h.w.rounds.has('A:' + id), '舊注單沒有重送');
   },
   async '5 過期（超過 10 分鐘）不重送'(h, ok) {
@@ -138,9 +146,22 @@ const CASES = {
     ok(await h.unlocked() && await h.bal() === 555, `餘額應為 555，實際 ${await h.bal()}`);
   },
   async '8 登入失效時保留注單、不無限重試'(h, ok) {
-    const id = await lose(h, 'not-received'); await h.drop(); h.w.mode = 'unauthorized'; await h.reconnect(); await wait(300);
-    const n = h.sent(id); await wait(5000);
-    ok(h.sent(id) === n, '仍在重試'); ok(await h.pend(), '注單被刪'); ok(await h.locked(), '沒有鎖住'); ok(/重新整理/.test(await h.notice()), '沒有提示玩家');
+    const id = await lose(h, 'not-received'); await h.drop(); h.w.mode = 'unauthorized'; await h.reconnect();
+    ok(await until(async () => /重新整理/.test(await h.notice())), '沒有提示玩家'); const n = h.sent(id); await wait(5000);
+    ok(h.sent(id) === n, '仍在重試'); ok(await h.pend(), '注單被刪'); ok(await h.locked(), '沒有鎖住');
+  },
+  async '9 過期又登入失效：提示重新登入、不重試、不多開訪客'(h, ok) {
+    const id = await lose(h, 'not-received'); h.w.mode = 'ok'; await h.drop(); const n = h.sent(id);
+    await h.page.evaluate(() => { const k = 'foxslot-pending-cascading-A', p = JSON.parse(localStorage.getItem(k)); p.at = 0; localStorage.setItem(k, JSON.stringify(p)); });
+    h.w.expired = true; await h.reconnect();
+    ok(await until(async () => /重新整理/.test(await h.notice()), 8000), '沒有提示重新登入'); await wait(5000);
+    ok(h.w.guests === 0, `多開了 ${h.w.guests} 個訪客`); ok(h.sent(id) === n, '過期仍重送'); ok(await h.locked(), '沒有鎖住');
+  },
+  async '10 存檔寫不進去時，同一頁仍會補回'(h, ok) {
+    await h.page.evaluate(() => { Storage.prototype.setItem = () => { throw new Error('QuotaExceededError'); }; });
+    await lose(h, 'backend_unavailable'); ok(await h.locked(), '結果不明時沒有鎖住');
+    h.w.mode = 'ok'; ok(await h.unlocked(), '沒有補回');
+    ok(h.w.rounds.size === 1 && h.w.log.length > 1, '沒有以同一個 betId 重送'); ok(await h.bal() === h.w.bal.A, '餘額與伺服器不同');
   },
 };
 

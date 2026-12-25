@@ -10,13 +10,14 @@ registerHooks({
 });
 const { GameApi, PEND_TTL_MS } = await import('../assets/scripts/net.ts');
 
-const KEY = a => 'foxslot-pending-cocos-' + a;
+const KEY = (a, g = 'cascading') => `foxslot-pending-cocos-${a}-${g}`;
 const pend = (a = 'A') => JSON.parse(mem.get(KEY(a)) || 'null');
 const tick = ms => new Promise(r => setTimeout(r, ms));
+const until = async (fn, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await tick(10)) if (fn()) return true; return false; };
 
 function world(t) {
   mem.clear(); mem.set('foxslot-token', 'A'); mem.set('foxslot-ws', 'ws://fake/ws');
-  const w = { bal: { A: 1000, B: 1000 }, rounds: new Map(), log: [], mode: 'ok', net: null, events: [] };
+  const w = { bal: { A: 1000, B: 1000 }, rounds: new Map(), log: [], mode: 'ok', net: null, events: [], expired: false, guests: 0 };
   let n = 0;
   globalThis.fetch = async () => ({ json: async () => ({ spki: 'x' }) });
   globalThis.FoxWSClient = {
@@ -28,6 +29,9 @@ function world(t) {
       down() { this.state = 'closed'; this.o.onState('closed', { willRetry: true }); }
       async request(op, d) {
         const tk = this.token, fail = code => { throw Object.assign(new Error(code), { code, data: {} }); };
+        if (op === 'auth' && w.expired) { w.guests++; return { player: { id: 'G' + w.guests, balance: 100000 } }; }   // 後台：訪客權杖過期會開新訪客
+        if (w.expired) fail('unauthorized');
+        if (op === 'history') return { rounds: [] };
         if (op === 'auth') return { player: { id: tk, balance: w.bal[tk] } };
         w.log.push({ tk, betId: d.betId });
         await tick(5);
@@ -40,7 +44,7 @@ function world(t) {
       }
     },
   };
-  const open = async () => { const a = new GameApi(); a.onPending = e => w.events.push(e); const p = await a.session(); t.after(() => clearTimeout(a.timer)); return { a, p }; };
+  const open = async (game = 'cascading') => { const a = new GameApi(); a.game = game; a.onPending = e => w.events.push(e); const p = await a.session(); t.after(() => clearTimeout(a.timer)); return { a, p }; };
   return { w, open };
 }
 
@@ -62,7 +66,7 @@ test('Cocos：換帳號不重送，原帳號的注單保留', async t => {
 test('Cocos：backend_unavailable 保留注單並定時補回，不重複下注', async t => {
   const { w, open } = world(t); const { a } = await open();
   w.mode = 'backend_unavailable'; await assert.rejects(a.spin('cascading', 10)); await a.session(); assert.ok(a.owed && pend());
-  w.mode = 'ok'; await tick(2300);
+  w.mode = 'ok'; assert.ok(await until(() => !a.owed), '沒有自動補回');
   assert.equal(a.owed, false); assert.equal(w.rounds.size, 1); assert.equal(w.events.at(-1).balance, w.bal.A);
 });
 
@@ -71,7 +75,7 @@ test('Cocos：重連後自動補單；補完前不能轉、不覆蓋舊注單', 
   w.mode = 'timeout'; await assert.rejects(a.spin('cascading', 10)); const id = pend().betId;
   w.net.down(); w.mode = 'ok'; w.net.up();
   await assert.rejects(a.spin('cascading', 10), e => e.code === 'pending'); assert.equal(pend().betId, id);
-  await tick(50); assert.ok(w.rounds.has('A:' + id)); assert.equal(a.owed, false);
+  assert.ok(await until(() => !a.owed)); assert.ok(w.rounds.has('A:' + id)); assert.equal(a.owed, false);
   await a.spin('cascading', 10); assert.equal(w.rounds.size, 2);
 });
 
@@ -86,4 +90,28 @@ test('Cocos：過期不重送，並重新同步餘額', async t => {
 test('Cocos：伺服器明確拒絕時刪除注單', async t => {
   const { w, open } = world(t); const { a } = await open();
   w.mode = 'insufficient'; await assert.rejects(a.spin('cascading', 10)); assert.equal(pend(), null); assert.equal(a.owed, false);
+});
+
+test('Cocos：每款遊戲各存一筆，開別款不會補到這一款的局', async t => {
+  const { w, open } = world(t); const { a } = await open('cascading');
+  w.mode = 'timeout'; await assert.rejects(a.spin('cascading', 10)); const n = w.log.length;
+  w.mode = 'ok'; const { a: b } = await open('way');
+  assert.equal(w.log.length, n); assert.equal(b.owed, false); await b.spin('way', 10); assert.ok(pend());
+});
+
+test('Cocos：過期又登入失效時提示重新登入，不重試、不多開訪客', async t => {
+  const { w, open } = world(t); const { a } = await open();
+  w.mode = 'timeout'; await assert.rejects(a.spin('cascading', 10)); w.net.down();
+  mem.set(KEY('A'), JSON.stringify({ ...pend(), at: 0 }));
+  w.mode = 'ok'; w.expired = true; w.net.up();
+  assert.ok(await until(() => w.events.length, 3000), '沒有通知'); assert.equal(w.events.at(-1).kind, 'signedOut');
+  await tick(2500); assert.equal(w.guests, 0); assert.ok(a.owed);
+});
+
+test('Cocos：存檔寫不進去時，同一頁仍會補回', async t => {
+  const { w, open } = world(t); const { a } = await open();
+  const ls = globalThis.__ccSys.localStorage, set = ls.setItem; t.after(() => { ls.setItem = set; });
+  ls.setItem = () => { throw new Error('QuotaExceededError'); };
+  w.mode = 'backend_unavailable'; await assert.rejects(a.spin('cascading', 10), e => e.code === 'backend_unavailable');
+  w.mode = 'ok'; await a.session(); assert.equal(a.owed, false); assert.equal(w.rounds.size, 1); assert.equal(w.events.at(-1).kind, 'settled');
 });

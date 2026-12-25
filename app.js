@@ -395,11 +395,13 @@
    * at＝下注時間（毫秒）；超過 PEND_TTL_MS 就不再重送。 */
   const PEND_TTL_MS = 10 * 60 * 1000;   // 待補注單有效時間；Cocos 版在 net.ts 有同名設定，要一起改
   const pendKey = acct => `${PEND_KEY}-${acct}`;
+  let held = null;   // 同一筆也留在記憶體：存檔寫不進去時，這一頁沒關掉前仍然補得回來
   function readPend() {
     const p = S.acct == null ? null : load(pendKey(S.acct));
-    return p && p.betId ? p : null;
+    return p && p.betId ? p : held && held.acct === S.acct ? held : null;
   }
   function clearPend(acct, betId) {   // 只刪自己那一筆（另一個分頁可能已經存了新的）
+    if (held && held.betId === betId) held = null;
     const p = load(pendKey(acct));
     if (p && p.betId === betId) { try { localStorage.removeItem(pendKey(acct)); } catch (e) { /* ignore */ } }
   }
@@ -493,11 +495,13 @@
     netNotice('正在確認上一局結果，完成後才能旋轉…');
     resuming = true;
     let done = false;
-    try { done = await settle(p, S.acct); } finally { resuming = false; }
+    try { done = await settle(p, S.acct); } catch (e) {
+      if (e.code === 'unauthorized') { signedOut(); return; }   // 注單留著並維持鎖定，同一個帳號重新登入後再處理
+    } finally { resuming = false; }
     if (!done) { retryResume(); return; }
     resumeTries = 0;
   }
-  /** 處理一筆待補注單；回傳 false＝還不能確定，稍後再試 */
+  /** 處理一筆待補注單；回傳 false＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
   async function settle(p, acct) {
     let r = null, err = null, bal = null;
     const expired = !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
@@ -507,7 +511,7 @@
     } else {
       try { r = await net.request('spin', { game: GAME, bet: p.bet, betId: p.betId }); } catch (e) { err = e; }
       if (acct !== S.acct) return false;
-      if (err && err.code === 'unauthorized') { signedOut(); return true; }   // 注單留著並維持鎖定，同一個帳號重新登入後再處理
+      if (err && err.code === 'unauthorized') throw err;
       if (err && !REJECTED.includes(err.code)) return false;
       // 重送拿到的 balance 是那一局當時的餘額，之後可能又玩過別的遊戲，所以重新查一次
       if (r && !r.replayed) bal = r.balance;
@@ -532,12 +536,17 @@
     clearTimeout(resumeTimer);
     resumeTimer = setTimeout(resumePending, Math.min(30000, 2000 * Math.pow(2, resumeTries++)));
   }
-  /** 向伺服器查目前帳號的最新餘額；查不到回 null */
+  /** 向伺服器查目前帳號的最新餘額；查不到回 null，登入失效丟出 unauthorized。
+   *  先查 history：訪客權杖過期時，直接 auth 會讓後台開一個新訪客，history 則只會被拒絕 */
   async function freshBalance() {
+    const acct = S.acct;
     try {
+      await net.request('history', { game: GAME, limit: 1 });
       const { player } = await net.request('auth', { token: net.token });
-      return player && player.id === S.acct ? player.balance : null;
-    } catch (e) { return null; }
+      if (!player || acct !== S.acct) return null;
+      if ((player.id ?? null) !== acct) throw Object.assign(new Error('登入已失效'), { code: 'unauthorized' });
+      return player.balance;
+    } catch (e) { if (e.code === 'unauthorized') throw e; return null; }
   }
   async function onRejected(e) {
     if (e.code === 'game_disabled') S.gameOff = true;
@@ -557,7 +566,8 @@
       return fail();
     }
     const betId = window.FoxWSClient.newBetId();
-    if (acct != null) store(pendKey(acct), { betId, bet: B, at: Date.now() });
+    held = { acct, betId, bet: B, at: Date.now() };
+    if (acct != null) store(pendKey(acct), held);
     S.cut = false;   // 這注等待期間有沒有斷過線（斷過就可能重送過）
     try {
       const r = await net.request('spin', { game: GAME, bet: B, betId }, { resend: true });
