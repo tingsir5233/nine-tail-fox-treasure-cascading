@@ -45,9 +45,15 @@ const CASES = {
     ok(!s.pend, '待派彩沒有清掉');
   },
   async '2 播放中另一個分頁改投注，再重整，贏分與紀錄不遺失'(h, ok) {
-    const b = await h.open(), a = await h.open(); await a.click('#turbo'); const { win, before } = await h.spinWin(a);
-    await b.click('#betPlus'); ok((await h.save(a)).pend, '待派彩的一局被蓋掉');
-    await a.reload(); const s = await h.save(a), want = r2(before - BET + win);
+    const b = await h.open(), a = await h.open(); await a.click('#turbo'); let win, want, now;
+    for (let i = 0; i < 5; i++) {
+      const r = await h.spinWin(a); win = r.win; want = r2(r.before - BET + win);
+      await b.click('#betPlus'); now = await h.save(a);
+      if (now.pend || now.bal !== want) break;
+      await h.done(a);   // 電腦太忙，按下去之前這局已播完並正確派彩：沒測到播放中，換一局再試
+    }
+    ok(now.pend, '待派彩的一局被蓋掉');
+    await a.reload(); const s = await h.save(a);
     ok(s.bal === want && await h.bal(a) === want, `應為 ${want}，實際 ${s.bal}`); ok(s.hist[0].win === win, '紀錄遺失');
   },
   async '3 兩個分頁同時播放，總帳正確'(h, ok) {

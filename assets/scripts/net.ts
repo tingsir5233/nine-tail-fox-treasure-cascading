@@ -36,7 +36,7 @@ export class ApiError extends Error {
 export interface SpinResult { roundId: number; bet: number; win: number; balance: number; round: any; replayed?: boolean }
 interface Pending { game: string; bet: number; betId: string; at: number }
 /** 待補注單處理完的通知 */
-export interface PendingEvent { kind: 'settled' | 'rejected' | 'expired' | 'signedOut'; bet: number; win?: number; balance?: number; message?: string }
+export interface PendingEvent { kind: 'settled' | 'rejected' | 'expired' | 'signedOut' | 'frozen'; bet: number; win?: number; balance?: number; message?: string }
 export interface PlayerInfo { id: number; name: string; balance: number; status: string }
 
 function client(): any {
@@ -60,7 +60,7 @@ export class GameApi {
   owed = false;
   /** 登入已失效：要重新整理才能再玩 */
   signedOut = false;
-  /** 待補注單處理完或登入失效時呼叫（可能在背景重連後發生） */
+  /** 待補注單處理完、登入失效或帳號停用時呼叫（可能在背景重連後發生） */
   onPending: (ev: PendingEvent) => void = () => { /* 由 SlotBase 設定 */ };
   private ws: any = null;
   private acct: any = null;        // 目前連線的帳號編號（伺服器給的 player.id）
@@ -69,6 +69,9 @@ export class GameApi {
   private resuming: Promise<void> | null = null;
   private timer: any = null;
   private tries = 0;
+  private retryAt = 0;             // 最早什麼時候可以再補（重連也要遵守）
+  private frozen = false;          // 帳號停用中（已提示過）
+  private reconnect: any = null;   // 停用後定時重連
   private held: (Pending & { acct: any }) | null = null;   // 同一筆也留在記憶體：存檔寫不進去時，沒關掉前仍然補得回來
 
   constructor() {
@@ -109,8 +112,8 @@ export class GameApi {
         url: this.base, serverKey: SERVER_KEY || await this.devKey(), token: storage.getItem(TOKEN_KEY) || null,
         onToken: (t: string | null) => { if (t) storage.setItem(TOKEN_KEY, t); else storage.removeItem(TOKEN_KEY); },
         onState: (st: string, info: any) => {
-          if (st === 'ready') { this.acct = info.player && info.player.id != null ? info.player.id : null; this.resumePending(); }
-          else if (st === 'closed') { this.cut = true; if (info.error) this.checkAccount(info.error); }
+          if (st === 'ready') { this.frozen = false; this.acct = info.player && info.player.id != null ? info.player.id : null; this.resumePending(); }
+          else if (st === 'closed') { this.cut = true; if (info.error) { this.checkAccount(info.error); this.stopped(info); } }
         },
       });
     }
@@ -148,6 +151,15 @@ export class GameApi {
     try { this.ws.close(); } catch (x) { /* 已關閉 */ }
     this.onPending({ kind: 'signedOut', bet: 0 });
   }
+  /** 重連遇到帳號停用等錯誤時 foxws.js 會停止：提示原因（只提示一次），並每 30 秒再試，後台解除停用後自動恢復 */
+  private stopped(info: any) {
+    if (info.willRetry || this.signedOut || info.error.code === 'no_server_key') return;
+    clearTimeout(this.reconnect);
+    this.reconnect = setTimeout(() => { this.ws.connect().catch(() => { /* 失敗會再進到這裡 */ }); }, 30000);
+    if (info.error.code !== 'frozen' || this.frozen) return;
+    this.frozen = true;
+    this.onPending({ kind: 'frozen', bet: 0, message: info.error.message });
+  }
   /** 每注帶唯一 betId；斷線時等重連後以同一個 betId 重送，伺服器只扣一次款 */
   async spin(game: string, bet: number): Promise<SpinResult> {
     const c = await this.conn();
@@ -164,7 +176,8 @@ export class GameApi {
       this.clearPend(acct, betId);
       return r;
     } catch (e) {
-      if (REJECTED.includes(e.code) || (REFUSED.includes(e.code) && !this.cut)) this.clearPend(acct, betId);
+      const unsure = e.code === 'frozen' && this.cut;   // 重連驗證時才發現帳號停用：斷線前那注可能已經結算
+      if ((REJECTED.includes(e.code) && !unsure) || (REFUSED.includes(e.code) && !this.cut)) this.clearPend(acct, betId);
       else this.owed = true;
       this.checkAccount(e);
       throw toApiError(e);
@@ -192,12 +205,18 @@ export class GameApi {
     if (this.spinning || !this.ws || this.ws.state !== 'ready') return Promise.resolve();
     const p = this.readPend();
     this.owed = !!p;
-    if (!p) { this.tries = 0; return Promise.resolve(); }
+    if (!p) { this.tries = this.retryAt = 0; return Promise.resolve(); }
+    const left = Math.min(30000, this.retryAt - Date.now());
+    if (left > 0) { this.timer = setTimeout(() => this.resumePending(), left); return Promise.resolve(); }   // 剛失敗過：重連也要等，連線反覆中斷時才不會一直重送
     this.resuming = this.settle(p, this.acct).catch((e): null => { this.checkAccount(e); return null; })   // 登入失效：注單留著，同一個帳號重新登入後再處理
       .then(ev => {
       this.resuming = null;
-      if (ev) { this.tries = 0; this.onPending(ev); }
-      else if (!this.signedOut) this.timer = setTimeout(() => this.resumePending(), Math.min(30000, 2000 * Math.pow(2, this.tries++)));   // 2 秒起、最多 30 秒一次
+      if (ev) { this.tries = this.retryAt = 0; this.onPending(ev); }
+      else if (!this.signedOut) {   // 2 秒起、最多 30 秒一次
+        const wait = Math.min(30000, 2000 * Math.pow(2, this.tries++));
+        this.retryAt = Date.now() + wait;
+        this.timer = setTimeout(() => this.resumePending(), wait);
+      }
     });
     return this.resuming;
   }

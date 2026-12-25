@@ -288,9 +288,11 @@ export class SlotBase extends Component {
     if (ev.kind === 'settled') this.banner('上一局已結算', `投注 ${fmt(ev.bet)}，贏分 ${fmt(ev.win || 0)}`, 2000);
     else if (ev.kind === 'expired') this.banner('上一局未確認', `超過 ${fmt(PEND_TTL_MS / 60000)} 分鐘，不再重送；餘額已同步`, 2400);
     else if (ev.kind === 'rejected') this.banner('上一局沒有成立', ev.message || '', 2000);
+    else if (ev.kind === 'frozen') { if (!this.S.busy) this.frozenNotice(ev.message); }   // 旋轉中由 netError 提示
     else this.signedOutNotice();
   }
 
+  private frozenNotice(message?: string) { return this.banner('帳號已停用', `${message || '請洽客服'}；解除停用後會自動恢復`, 2400); }
   private signedOutNotice() { return this.banner('登入已失效', '請重新整理頁面後再玩', 2400); }
 
   /** 伺服器拒絕或連線失敗：同步餘額並提示 */
@@ -305,6 +307,7 @@ export class SlotBase extends Component {
     if (err && err.code === 'bet_limit') await this.loadGameConfig(); // 後台改了投注範圍
     this.ui();
     if (unsure && !this.owed) return;   // 已補回，pendingDone 提示過了
+    if (err && err.code === 'frozen') { await this.frozenNotice(err.message); return; }
     if (unsure) { await this.banner('伺服器沒有回應', '會自動補回這局結果，完成後才能旋轉', 1800); return; }
     const title = err && err.code === 'game_disabled' ? '遊戲維護中' : '無法完成這一局';
     await this.banner(title, (err && err.message) || '連線錯誤', 1800);

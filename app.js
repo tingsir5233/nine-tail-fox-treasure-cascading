@@ -479,9 +479,15 @@
     return (await (await fetch(http)).json()).spki;
   }
 
+  /** 帳號被停用：顯示原因並定時重試，後台解除停用後自動恢復（保留權杖，才回得到原帳號） */
+  let onlineTimer = null;
+  function onFrozen(e) { S.frozen = true; netNotice(`${e.message}；解除停用後會自動恢復`); }
+  function onlineLater(ms) { clearTimeout(onlineTimer); onlineTimer = setTimeout(goOnline, ms); }
+
   async function goOnline() {
     S.net = 'connecting'; ui();
-    netNotice('連線中…');
+    clearTimeout(onlineTimer);
+    if (!S.frozen) netNotice('連線中…');   // 帳號停用時會定時重試，畫面維持顯示停用原因
     const { FoxWS } = window.FoxWSClient;
     if (net) { try { net.close(); } catch (e) { /* 舊連線已關 */ } }   // 重試前關掉上一條，免得它在背景用舊權杖一直重連
     const conn = new FoxWS({
@@ -490,14 +496,17 @@
       onState: (st, info) => {
         if (net !== conn) return;   // 已被新連線取代：舊連線較晚的事件不能影響畫面
         if (st === 'ready') {
-          S.net = 'ready';
+          S.net = 'ready'; S.frozen = false;
           S.acct = info.player && info.player.id != null ? info.player.id : null;
           if (info.player && !S.busy) S.bal = info.player.balance;
           netNotice('已連線', 'ok', 1200);
           resumePending();   // 第一次連上和每次重連都補；同步鎖住旋轉，補完才開放
         } else if (st === 'closed') {
           S.net = 'down'; S.cut = true;
-          if (info.error && info.error.code === 'unauthorized') signedOut();
+          const code = info.error && info.error.code;
+          if (code && !info.willRetry && !['unauthorized', 'no_server_key'].includes(code)) onlineLater(30000);   // foxws.js 已停止重連，改由這裡定時再試
+          if (code === 'unauthorized') signedOut();
+          else if (code === 'frozen') onFrozen(info.error);
           else netNotice(!info.willRetry ? (info.error && info.error.message) || '已離線' : S.busy ? '連線中斷，重新連線中…這局以伺服器結果為準，不會重複扣款' : '連線中斷，重新連線中…');
         } else if (st === 'connecting' && S.net !== 'ready') {
           S.net = 'connecting';
@@ -514,17 +523,16 @@
         try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ }
         netNotice('登入資料損壞，改用訪客重新連線…');
         S.net = 'down'; ui();
-        setTimeout(goOnline, 800);
+        onlineLater(800);
         return;
       }
-      if (e.code === 'unauthorized' || e.code === 'frozen') {
-        try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ }
-        netNotice(e.code === 'frozen' ? e.message : '登入已失效，請重新整理頁面');
-      } else if (e.code === 'no_server_key') netNotice(e.message);
+      if (e.code === 'unauthorized') signedOut();
+      else if (e.code === 'frozen') onFrozen(e);
+      else if (e.code === 'no_server_key') netNotice(e.message);
       else if (['network', 'timeout', 'closed', 'disconnected', 'protocol'].includes(e.code)) netNotice('無法連線到伺服器，正在重試…');
       else netNotice(e.message + '（稍後自動重試）');      // 伺服器明確拒絕，例如建立訪客太頻繁、伺服器身分驗證失敗
       S.net = 'down'; ui();
-      if (!['unauthorized', 'frozen', 'no_server_key'].includes(e.code)) setTimeout(goOnline, ['network', 'timeout', 'closed', 'disconnected'].includes(e.code) ? 3000 : 30000);
+      if (!['unauthorized', 'no_server_key'].includes(e.code)) onlineLater(['network', 'timeout', 'closed', 'disconnected'].includes(e.code) ? 3000 : 30000);
       return;
     }
     await syncConfig();
@@ -560,21 +568,23 @@
 
   /** 還沒確認結果的那一注：用同一個 betId 向伺服器要結果（已結算就回同一局，不會重複扣款）。確認前 S.owed 鎖住旋轉。
    *  不用 resend：斷線時直接失敗，重連後會再進來並重新核對帳號。 */
-  let resuming = false, resumeTimer = null, resumeTries = 0;
+  let resuming = false, resumeTimer = null, resumeTries = 0, resumeAt = 0;   // resumeAt：最早什麼時候可以再試
   async function resumePending() {
     clearTimeout(resumeTimer);
     if (resuming || S.busy || S.net !== 'ready') return;   // busy：這局的請求還在等，由 onlineSpin 處理
     const p = readPend();
     S.owed = !!p; ui();
-    if (!p) { resumeTries = 0; return; }
+    if (!p) { resumeTries = resumeAt = 0; return; }
     netNotice('正在確認上一局結果，完成後才能旋轉…');
+    const left = Math.min(30000, resumeAt - Date.now());
+    if (left > 0) { resumeTimer = setTimeout(resumePending, left); return; }   // 剛失敗過：重連也要等，連線反覆中斷時才不會一直重送
     resuming = true;
     let done = false;
     try { done = await settle(p, S.acct); } catch (e) {
       if (e.code === 'unauthorized') { signedOut(); return; }   // 注單留著並維持鎖定，同一個帳號重新登入後再處理
     } finally { resuming = false; }
     if (!done) { retryResume(); return; }
-    resumeTries = 0;
+    resumeTries = resumeAt = 0;
   }
   /** 處理一筆待補注單；回傳 false＝還不能確定，稍後再試；登入失效時丟出 unauthorized */
   async function settle(p, acct) {
@@ -605,10 +615,12 @@
     else netNotice(`上一局沒有成立：${err.message}`, null, 4000);
     return true;
   }
-  /** 稍後再試（2 秒起、最多 30 秒一次）；斷線時不必等，重連會立刻處理 */
+  /** 稍後再試（2 秒起、最多 30 秒一次）；中途重連也遵守同一個間隔 */
   function retryResume() {
     clearTimeout(resumeTimer);
-    resumeTimer = setTimeout(resumePending, Math.min(30000, 2000 * Math.pow(2, resumeTries++)));
+    const wait = Math.min(30000, 2000 * Math.pow(2, resumeTries++));
+    resumeAt = Date.now() + wait;
+    resumeTimer = setTimeout(resumePending, wait);
   }
   /** 向伺服器查目前帳號的最新餘額；查不到回 null，登入失效丟出 unauthorized。
    *  先查 history：訪客權杖過期時，直接 auth 會讓後台開一個新訪客，history 則只會被拒絕。
@@ -655,7 +667,8 @@
       clearPend(acct, betId);
       return r;
     } catch (e) {
-      const dead = REJECTED.includes(e.code) || (REFUSED.includes(e.code) && !S.cut);
+      const unsure = e.code === 'frozen' && S.cut;   // 重連驗證時才發現帳號停用：斷線前那注可能已經結算
+      const dead = (REJECTED.includes(e.code) && !unsure) || (REFUSED.includes(e.code) && !S.cut);
       S.bal = typeof (e.data && e.data.balance) === 'number' ? e.data.balance : round2(S.bal + B);
       if (dead) {
         clearPend(acct, betId);
@@ -663,7 +676,8 @@
         netNotice(e.message, null, 3500);
       } else {
         S.owed = true;
-        netNotice('伺服器沒有回應，會自動補回這局結果，完成後才能旋轉');
+        if (unsure) onFrozen(e);
+        else netNotice('伺服器沒有回應，會自動補回這局結果，完成後才能旋轉');
       }
       if (e.code === 'unauthorized') signedOut();
       return fail();
