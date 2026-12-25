@@ -48,21 +48,35 @@
   function load(key) { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } }
   function store(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { /* 無痕模式等情況忽略 */ } }
 
+  // 一筆遊戲紀錄的格式；存檔裡格式不對的紀錄直接略過，避免畫面壞掉
+  function okRow(r) {
+    return !!r && typeof r === 'object' && typeof r.t === 'string' && /^[0-9: ]{0,12}$/.test(r.t) && typeof r.bet === 'number' && r.bet > 0 &&
+      typeof r.win === 'number' && isFinite(r.win) && r.win >= 0 && typeof r.note === 'string' && !/[<>&"]/.test(r.note);
+  }
   if (ONLINE) STORE_KEY.game += '-online';
   const saved = load(STORE_KEY.game);
   if (ONLINE && saved) S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
-  else if (saved && typeof saved.bal === 'number') {
-    S.bal = saved.bal;
+  else if (saved && typeof saved.bal === 'number' && isFinite(saved.bal) && saved.bal >= 0 && saved.bal < 1e12) {   // 存檔被改壞（負數、超大數）就當沒有存檔
+    S.bal = Math.round(saved.bal * 100) / 100;
     S.bi = Math.min(BETS.length - 1, Math.max(0, saved.bi | 0));
-    if (Array.isArray(saved.hist)) S.hist = saved.hist.slice(0, HIST_MAX);
+    if (Array.isArray(saved.hist)) S.hist = saved.hist.filter(okRow).slice(0, HIST_MAX);
     // 上次在播放中關掉或重整：扣注已存檔，這裡補發該局贏分並補記一筆紀錄
     const p = saved.pend;
-    if (p && typeof p.win === 'number' && p.win >= 0 && p.row) {
+    if (p && typeof p.win === 'number' && isFinite(p.win) && p.win >= 0 && okRow(p.row)) {
       S.bal = Math.round((S.bal + p.win) * 100) / 100;
       S.hist.unshift(p.row); S.hist.length = Math.min(S.hist.length, HIST_MAX);
       S.resumed = p;
     }
   }
+  // 同一個瀏覽器開了兩個分頁：另一個分頁存檔後，這邊跟著更新餘額與紀錄，避免舊資料蓋掉新結果
+  if (!ONLINE) window.addEventListener('storage', e => {
+    if (e.key !== STORE_KEY.game || !e.newValue) return;
+    let v; try { v = JSON.parse(e.newValue); } catch (x) { return; }
+    if (!v || typeof v.bal !== 'number' || !isFinite(v.bal) || v.bal < 0 || v.bal >= 1e12) return;
+    S.bal = v.bal;
+    if (Array.isArray(v.hist)) S.hist = v.hist.filter(okRow).slice(0, HIST_MAX);
+    if (!S.busy) { ui(); renderHist(); }
+  });
   function save() { store(STORE_KEY.game, ONLINE ? { bi: S.bi } : { bal: S.bal, bi: S.bi, hist: S.hist, pend: S.pend || null }); }
 
   const fmt = n => n.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 0 });
@@ -143,7 +157,9 @@
   setInterval(sessLine, 15000);
   function ui() {
     sessLine(); payAtBet();
-    $('poor').hidden = !(!S.busy && S.bal < bet() && S.bal >= BETS[0] && canPlay());
+    const broke = S.bal < BETS[0];   // 連最低投注都不夠
+    $('poor').hidden = !(!S.busy && S.bal < bet() && canPlay());
+    $('poor').textContent = broke ? (ONLINE ? '餘額不足，無法下注' : '點數用完了，可到設定重設') : '餘額不足，請降低投注';
     $('bal').textContent = fmt(S.bal);
     $('betTxt').textContent = fmt(bet());
     $('betMinus').disabled = S.busy || S.bi === 0;
@@ -236,7 +252,7 @@
   /* ================= 播放一局 ================= */
   // 引擎一次算完整局，這裡依 steps 逐步播放動畫
   /* 中獎說明放哪裡：手機橫式盤面上下沒空間，改放進「贏分」框；其他畫面放在盤面邊緣 */
-  const LANDSCAPE = matchMedia('(max-height:520px) and (orientation:landscape)');
+  const LANDSCAPE = matchMedia('(max-height:520px) and (orientation:landscape), (max-height:520px) and (max-width:599px)');
   function tagHost() { return LANDSCAPE.matches ? $('winBox') : $('board'); }
   LANDSCAPE.addEventListener('change', () => { const t = $('wintag'); if (t) tagHost().appendChild(t); });
   function clearTag() { const t = $('wintag'); if (t) t.remove(); }
@@ -421,8 +437,9 @@
     S.net = 'connecting'; ui();
     netNotice('連線中…');
     const { FoxWS } = window.FoxWSClient;
+    if (net) { try { net.close(); } catch (e) { /* 舊連線已關 */ } }   // 重試前關掉上一條，免得它在背景用舊權杖一直重連
     net = new FoxWS({
-      url: NETCFG.url, serverKey: await serverKeyFor(NETCFG.url).catch(() => ''), token: localStorage.getItem(TOKEN_KEY),
+      url: NETCFG.url, serverKey: await serverKeyFor(NETCFG.url).catch(() => ''), token: (() => { try { return localStorage.getItem(TOKEN_KEY); } catch (e) { return null; } })(),
       onToken: t => { try { t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY); } catch (e) { /* 無痕模式 */ } },
       onState: (st, info) => {
         if (st === 'ready') {
@@ -443,6 +460,14 @@
     try {
       await net.connect();
     } catch (e) {
+      if (e.code === 'bad_request' && net.token && !S.tokReset) {   // 存的權杖壞掉（被改過、截斷）：丟掉它，改用訪客重新連線
+        S.tokReset = true;
+        try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ }
+        netNotice('登入資料損壞，改用訪客重新連線…');
+        S.net = 'down'; ui();
+        setTimeout(goOnline, 800);
+        return;
+      }
       if (e.code === 'unauthorized' || e.code === 'frozen') {
         try { localStorage.removeItem(TOKEN_KEY); } catch (x) { /* ignore */ }
         netNotice(e.code === 'frozen' ? e.message : '登入已失效，請重新整理頁面');
@@ -653,6 +678,7 @@
       e.preventDefault();
       if (!S.busy) play(); else S.hurry = true;   // 播放中再按：本局剩下的動畫加速
     } else if (e.code === 'Escape') {
+      $('betpop').classList.remove('show');
       mSet.classList.remove('show'); mLeave.classList.remove('show'); autopop.classList.remove('show');
     }
   });
