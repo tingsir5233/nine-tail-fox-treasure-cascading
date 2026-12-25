@@ -11,7 +11,7 @@ import {
 } from './ui';
 import { SymbolTile, drawBackground, drawFox } from './art';
 import { SynthAudio, SfxKind } from './audio';
-import { GameApi, ApiError } from './net';
+import { GameApi, ApiError, PendingEvent, PEND_TTL_MS } from './net';
 
 const { ccclass } = _decorator;
 
@@ -240,6 +240,7 @@ export class SlotBase extends Component {
   private async connect() {
     if (!this.api.enabled) return;
     const S = this.S;
+    this.api.onPending = ev => this.pendingDone(ev);
     S.busy = true; this.ui();
     try {
       const p = await this.api.session();
@@ -273,16 +274,32 @@ export class SlotBase extends Component {
     }
   }
 
+  /** 有一注還沒確認結果：補完才能再轉 */
+  private get owed() { return this.online && this.api.owed; }
+
+  /** 待補注單處理完：同步餘額並提示（可能在背景重連後發生） */
+  private pendingDone(ev: PendingEvent) {
+    if (this.online && !this.S.busy && typeof ev.balance === 'number') this.S.bal = ev.balance;
+    this.ui();
+    if (ev.kind === 'settled') this.banner('上一局已結算', `投注 ${fmt(ev.bet)}，贏分 ${fmt(ev.win || 0)}`, 2000);
+    else if (ev.kind === 'expired') this.banner('上一局未確認', `超過 ${fmt(PEND_TTL_MS / 60000)} 分鐘，不再重送；餘額已同步`, 2400);
+    else if (ev.kind === 'rejected') this.banner('上一局沒有成立', ev.message || '', 2000);
+    else this.banner('登入已失效', '請重新整理頁面', 2400);
+  }
+
   /** 伺服器拒絕或連線失敗：同步餘額並提示 */
   private async netError(e: any) {
     const err = e as ApiError;
     if (err && err.data && typeof err.data.balance === 'number') this.S.bal = err.data.balance;
     if (err && err.status === 401) { await this.connect(); return; } // 權杖失效：重新連線
-    if (err && err.status === 0) {
-      try { this.S.bal = (await this.api.session()).balance; } catch (e2) { /* 仍連不上 */ }
+    const unsure = this.owed;   // 結果不明：先補一次
+    if (err && (err.status === 0 || unsure)) {
+      try { const p = await this.api.session(); if (!this.owed) this.S.bal = p.balance; } catch (e2) { /* 仍連不上 */ }
     }
     if (err && err.code === 'bet_limit') await this.loadGameConfig(); // 後台改了投注範圍
     this.ui();
+    if (unsure && !this.owed) return;   // 已補回，pendingDone 提示過了
+    if (unsure) { await this.banner('伺服器沒有回應', '會自動補回這局結果，完成後才能旋轉', 1800); return; }
     const title = err && err.code === 'game_disabled' ? '遊戲維護中' : '無法完成這一局';
     await this.banner(title, (err && err.message) || '連線錯誤', 1800);
   }
@@ -549,20 +566,20 @@ export class SlotBase extends Component {
     this.betLabel.string = fmt(b);
     this.betMinus.disabled = S.busy || S.bi <= this.betLo;
     this.betPlus.disabled = S.busy || S.bi >= this.betHi;
-    this.spinBtn.disabled = S.busy || S.bal < b;
+    this.spinBtn.disabled = S.busy || S.bal < b || this.owed;
     const running = S.autoOn && !S.stop;
     this.autoBtn.on = running;
     this.autoBtn.fg = running ? C.dark : C.ink;
     this.autoBadge.active = running;
     if (running) this.autoBadgeLabel.string = S.auto === Infinity ? '∞' : String(S.auto + (S.busy ? 1 : 0));
-    this.autoBtn.disabled = S.autoOn ? false : (S.busy || S.bal < b);
+    this.autoBtn.disabled = S.autoOn ? false : (S.busy || S.bal < b || this.owed);
     this.turboBtn.on = S.turbo;
   }
 
   /* ================= 播放一局 ================= */
   async play() {
     const S = this.S;
-    if (S.busy || S.bal < this.bet()) return;
+    if (S.busy || S.bal < this.bet() || this.owed) return;
     S.busy = true;
     const B = this.bet();
     S.bal = round2(S.bal - B);
@@ -633,7 +650,7 @@ export class SlotBase extends Component {
   private onAuto() {
     const S = this.S;
     if (S.autoOn) { S.stop = true; S.auto = 0; this.ui(); return; }
-    if (S.busy || S.bal < this.bet()) return;
+    if (S.busy || S.bal < this.bet() || this.owed) return;
     if (this.autopop.active) this.closeAutopop();
     else { this.autopop.active = true; this.catcher.active = true; spawnFx(this.autopop, 0.3); }
   }
@@ -641,7 +658,7 @@ export class SlotBase extends Component {
   private startAuto(n: number) {
     const S = this.S;
     this.closeAutopop();
-    if (S.busy || S.autoOn || S.bal < this.bet()) return;
+    if (S.busy || S.autoOn || S.bal < this.bet() || this.owed) return;
     this.au.ensure();
     S.auto = n < 0 ? Infinity : n;
     this.autoLoop();

@@ -18,12 +18,15 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
-      - name: 連線用戶端協定測試（握手、竄改、重放、斷線重送）與數學健檢
+      - name: 連線用戶端協定測試（握手、竄改、重放、斷線重送）與數學健檢、Cocos 版待補注單
         working-directory: tests
         run: npm test
       - name: 介面煙霧測試（桌機、手機直式／橫式、平板、小手機）
         working-directory: tests
         run: npm run ui
+      - name: 待補注單測試（換帳號、後台逾時、重連、重整、過期）
+        working-directory: tests
+        run: npm run pending
       - name: 失敗截圖
         if: failure()
         uses: actions/upload-artifact@v4

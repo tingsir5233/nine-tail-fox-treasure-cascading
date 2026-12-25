@@ -14,12 +14,23 @@ export const SERVER_KEY = '';   // 正式環境必填（SPKI base64）
 const WS_KEY = 'foxslot-ws';
 const TOKEN_KEY = 'foxslot-token';
 const PEND_KEY = 'foxslot-pending-cocos';
+/** 待補注單有效時間；超過就不再重送。網頁版在 app.js 有同名設定，要一起改 */
+export const PEND_TTL_MS = 10 * 60 * 1000;
+/** 每個帳號各存一筆，換帳號時不會用別人的錢重送，也不會互相覆蓋 */
+const pendKey = (acct: any) => `${PEND_KEY}-${acct}`;
+// 伺服器查過 betId 之後才會回的拒絕：這注確定沒有成立。其他錯誤（逾時、斷線、backend_unavailable、server_error…）都可能已經結算
+const REJECTED = ['insufficient', 'bet_limit', 'game_disabled', 'frozen', 'bet_id_conflict', 'bad_bet', 'bad_game', 'bad_bet_id'];
+// 查 betId 之前就擋下的拒絕：只有這注從沒送出過時，才能確定沒有成立
+const REFUSED = ['rate_limited', 'unauthorized'];
 
 export class ApiError extends Error {
   constructor(message: string, public status: number, public code: string, public data: any = {}) { super(message); }
 }
 
 export interface SpinResult { roundId: number; bet: number; win: number; balance: number; round: any; replayed?: boolean }
+interface Pending { game: string; bet: number; betId: string; at: number }
+/** 待補注單處理完的通知 */
+export interface PendingEvent { kind: 'settled' | 'rejected' | 'expired' | 'signedOut'; bet: number; win?: number; balance?: number; message?: string }
 export interface PlayerInfo { id: number; name: string; balance: number; status: string }
 
 function client(): any {
@@ -37,7 +48,17 @@ function toApiError(e: any): ApiError {
 
 export class GameApi {
   base: string;
+  /** 有一注還沒確認結果：補完才能再轉 */
+  owed = false;
+  /** 待補注單處理完時呼叫（可能在背景重連後發生） */
+  onPending: (ev: PendingEvent) => void = () => { /* 由 SlotBase 設定 */ };
   private ws: any = null;
+  private acct: any = null;        // 目前連線的帳號編號（伺服器給的 player.id）
+  private spinning = false;        // 有一注正在等回應：由 spin() 處理，不另外補
+  private cut = false;             // 這注等待期間斷過線（可能重送過）
+  private resuming: Promise<void> | null = null;
+  private timer: any = null;
+  private tries = 0;
 
   constructor() {
     try {
@@ -46,6 +67,7 @@ export class GameApi {
       if (m) sys.localStorage.setItem(WS_KEY, decodeURIComponent(m[1]));
     } catch (e) { /* 原生平台沒有 location */ }
     const saved = sys.localStorage.getItem(WS_KEY);
+    sys.localStorage.removeItem(PEND_KEY);   // 舊版的待補注單沒記帳號，無法確認是誰的，不能重送
     this.base = (saved !== null && saved !== undefined ? saved : GameApi.defaultUrl()).trim();
   }
 
@@ -68,6 +90,10 @@ export class GameApi {
       this.ws = new FoxWS({
         url: this.base, serverKey: SERVER_KEY || await this.devKey(), token: sys.localStorage.getItem(TOKEN_KEY) || null,
         onToken: (t: string | null) => { if (t) sys.localStorage.setItem(TOKEN_KEY, t); else sys.localStorage.removeItem(TOKEN_KEY); },
+        onState: (st: string, info: any) => {
+          if (st === 'ready') { this.acct = info.player && info.player.id != null ? info.player.id : null; this.resumePending(); }
+          else if (st === 'closed') this.cut = true;
+        },
       });
     }
     try { await this.ws.connect(); } catch (e) { throw toApiError(e); }
@@ -88,7 +114,7 @@ export class GameApi {
     try { return await c.request(op, body, opts); } catch (e) { throw toApiError(e); }
   }
 
-  /** 取得（或第一次建立）訪客帳號；也會補回上次中斷的那一注 */
+  /** 取得（或第一次建立）訪客帳號；也會補回上次中斷的那一注（補不回時 owed 維持 true，之後自動再試） */
   async session(): Promise<PlayerInfo> {
     const c = await this.conn();
     await this.resumePending();
@@ -96,26 +122,87 @@ export class GameApi {
   }
   /** 每注帶唯一 betId；斷線時等重連後以同一個 betId 重送，伺服器只扣一次款 */
   async spin(game: string, bet: number): Promise<SpinResult> {
-    const betId = client().newBetId();
-    sys.localStorage.setItem(PEND_KEY, JSON.stringify({ game, bet, betId }));
+    const c = await this.conn();
+    if (this.owed || this.readPend()) {   // 舊注單還沒確認：先補完，不覆蓋
+      this.owed = true;
+      throw new ApiError('上一局結果還沒確認，請稍候', 0, 'pending');
+    }
+    const betId = client().newBetId(), acct = this.acct;
+    if (acct != null) sys.localStorage.setItem(pendKey(acct), JSON.stringify({ game, bet, betId, at: Date.now() }));
+    this.spinning = true; this.cut = false;
     try {
-      const r = await this.call('spin', { game, bet, betId }, { resend: true });
-      sys.localStorage.removeItem(PEND_KEY);
+      const r = await c.request('spin', { game, bet, betId }, { resend: true });
+      this.clearPend(acct, betId);
       return r;
     } catch (e) {
-      if ((e as ApiError).status !== 0) sys.localStorage.removeItem(PEND_KEY);
-      throw e;
-    }
+      if (REJECTED.includes(e.code) || (REFUSED.includes(e.code) && !this.cut)) this.clearPend(acct, betId);
+      else this.owed = true;
+      throw toApiError(e);
+    } finally { this.spinning = false; }
   }
   config(): Promise<{ games: { id: string; enabled: boolean; message: string; minBet: number; maxBet: number }[] }> { return this.call('config'); }
   reset(): Promise<{ balance: number }> { return this.call('reset'); }
 
-  private async resumePending() {
-    let p: any = null;
-    try { p = JSON.parse(sys.localStorage.getItem(PEND_KEY) || 'null'); } catch (e) { /* ignore */ }
-    if (!p || !p.betId) return;
-    try { await this.ws.request('spin', { game: p.game, bet: p.bet, betId: p.betId }, { resend: true }); } catch (e) { /* 伺服器拒絕：這注沒有成立 */ }
-    sys.localStorage.removeItem(PEND_KEY);
-    try { this.ws.player = (await this.ws.request('auth', { token: this.ws.token })).player; } catch (e) { /* 餘額稍後同步 */ }
+  /* ---------- 待補注單（規則與網頁版 app.js 相同） ---------- */
+  private readPend(): Pending | null {
+    if (this.acct == null) return null;
+    try { const p = JSON.parse(sys.localStorage.getItem(pendKey(this.acct)) || 'null'); return p && p.betId ? p : null; } catch (e) { return null; }
+  }
+  /** 只刪自己那一筆（另一個分頁可能已經存了新的） */
+  private clearPend(acct: any, betId: string) {
+    try { const k = pendKey(acct), p = JSON.parse(sys.localStorage.getItem(k) || 'null'); if (p && p.betId === betId) sys.localStorage.removeItem(k); } catch (e) { /* ignore */ }
+  }
+
+  /** 用同一個 betId 向伺服器要結果。第一次連上、每次重連、以及失敗後定時都會呼叫；同時只跑一個 */
+  private resumePending(): Promise<void> {
+    if (this.resuming) return this.resuming;
+    clearTimeout(this.timer);
+    if (this.spinning || !this.ws || this.ws.state !== 'ready') return Promise.resolve();
+    const p = this.readPend();
+    this.owed = !!p;
+    if (!p) { this.tries = 0; return Promise.resolve(); }
+    this.resuming = this.settle(p, this.acct).catch(() => null).then(ev => {
+      this.resuming = null;
+      if (ev) { this.tries = 0; this.onPending(ev); }
+      else this.timer = setTimeout(() => this.resumePending(), Math.min(30000, 2000 * Math.pow(2, this.tries++)));   // 2 秒起、最多 30 秒一次
+    });
+    return this.resuming;
+  }
+
+  /** 處理一筆待補注單；回傳 null＝還不能確定，稍後再試 */
+  private async settle(p: Pending, acct: any): Promise<PendingEvent | null> {
+    let r: any = null, err: any = null, balance: number | null = null;
+    const expired = !(Math.abs(Date.now() - p.at) < PEND_TTL_MS);
+    if (expired) {   // 過期不重送；若當時已結算，伺服器的餘額已經包含它，所以只要重新同步
+      balance = await this.freshBalance();
+      if (balance === null) return null;
+    } else {
+      // 不用 resend：斷線時直接失敗，重連後會再進來並重新核對帳號
+      try { r = await this.ws.request('spin', { game: p.game, bet: p.bet, betId: p.betId }); } catch (e) { err = e; }
+      if (acct !== this.acct) return null;
+      if (err && err.code === 'unauthorized') return { kind: 'signedOut', bet: p.bet };   // 注單留著並維持鎖定，同一個帳號重新登入後再處理
+      if (err && !REJECTED.includes(err.code)) return null;
+      // 重送拿到的 balance 是那一局當時的餘額，之後可能又玩過別的遊戲，所以重新查一次
+      if (r && !r.replayed) balance = r.balance;
+      else {
+        balance = await this.freshBalance();
+        if (balance === null) balance = r ? r.balance : err.data && err.data.balance;
+      }
+    }
+    if (acct !== this.acct) return null;
+    this.clearPend(acct, p.betId);
+    if (typeof balance === 'number' && this.ws.player) this.ws.player.balance = balance;
+    this.owed = false;
+    const base = { bet: p.bet, balance: typeof balance === 'number' ? balance : undefined };
+    if (expired) return { kind: 'expired', ...base };
+    return r ? { kind: 'settled', win: r.win, ...base } : { kind: 'rejected', message: err.message, ...base };
+  }
+
+  /** 向伺服器查目前帳號的最新餘額；查不到回 null */
+  private async freshBalance(): Promise<number | null> {
+    try {
+      const { player } = await this.ws.request('auth', { token: this.ws.token });
+      return player && player.id === this.acct ? player.balance : null;
+    } catch (e) { return null; }
   }
 }
