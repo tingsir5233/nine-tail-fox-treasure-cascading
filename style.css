@@ -326,3 +326,89 @@ td.w{color:var(--good);font-weight:700}
 @media (orientation:portrait) and (max-width:700px){.betpop{left:50%;transform:translateX(-50%)}}
 /* 手機橫式：操作區在右側，選單改從操作區左邊打開 */
 @media (max-height:520px) and (orientation:landscape){.betpop{grid-template-columns:repeat(5,44px);left:auto;right:calc(100% + 18px);bottom:-40px}.autopop{left:auto;right:calc(100% + 14px);bottom:0;transform:none}.sessline{flex-direction:column;gap:0}}
+
+/* ===== 極端尺寸：分割畫面、超窄、超矮、大平板 ===== */
+/* 手機上快速連點盤面加速時不要觸發雙擊放大，長按符號不要跳出選字／存圖選單 */
+.scene{touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+/* 超窄（iPad 1/3 分割畫面約 320 寬）：餘額欄讓出位置給投注加減鈕 */
+@media (max-width:380px){
+  .console{grid-template-columns:minmax(0,1fr) auto}
+  .stat{padding:4px 8px}
+  .stepper{gap:2px}
+}
+/* 大平板直放（iPad Pro 12.9、摺疊機展開）：盤面不再卡在 760，填滿寬度 */
+@media (orientation:portrait) and (min-width:900px) and (min-height:1000px){
+  .scene{--bs:min(calc(100vw - 40px),calc((100dvh - 420px) * var(--ratio)),980px)}
+}
+/* 觸控平板橫放（iPad 11、12.9 橫式）：收起九尾狐，盤面放大 */
+@media (orientation:landscape) and (min-height:521px) and (max-width:1400px) and (pointer:coarse){
+  .right{display:none}
+  .scene{grid-template-columns:minmax(0,1fr) auto minmax(0,.4fr);--bs:min(calc((100dvh - 230px) * var(--ratio)),calc(100vw - 300px),var(--bs-max,900px))}
+}
+/* 又矮又窄（手機上下分割、小視窗）：上方一排按鈕、中間盤面、下方兩排操作 */
+@media (max-height:520px) and (max-width:599px) and (max-aspect-ratio:3/2),(max-height:255px){
+  .scene{min-height:0;grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr) auto;grid-template-areas:"top" "board" "con";column-gap:0;
+    --bs:min(calc(100vw - 16px),calc((100dvh - 206px) * var(--ratio)))}
+  .scene::before,.right{display:none}
+  .top{position:relative;left:auto;top:auto;flex-direction:row;align-items:center;justify-content:space-between;gap:0;padding:4px 8px;z-index:5}
+  .top .logo{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .round{width:44px;height:44px}
+  .left{grid-area:top;justify-self:center;align-self:center;flex-direction:row;padding:0;z-index:6}
+  .tablet{width:auto;flex-direction:row;padding:4px 12px;border-radius:999px;gap:8px;align-items:center;border-width:2px}
+  .tablet small{margin:0;font-size:11px}
+  .tablet div{font-size:13px}.tablet div:last-child{font-size:18px}.tablet div:only-of-type{font-size:18px}
+  .boardwrap{justify-self:center;align-self:center;margin:0}
+  .board{padding:4px;border-width:2px;border-radius:12px}
+  .board::before,.board::after{display:none}
+  .grid{gap:3px}
+  .fsbar{top:-4px;font-size:12px;padding:1px 12px}
+  .console{justify-self:center;align-self:end;width:min(calc(100vw - 12px),560px);max-width:none;margin:4px 0 max(6px,env(safe-area-inset-bottom));
+    grid-template-columns:1fr 1fr;grid-template-areas:"bal win" "bet ctl";gap:6px;padding:6px;border-radius:16px}
+  .stat{height:auto;min-height:48px;padding:2px 8px}
+  .stat > span{font-size:10px}
+  .stat b{font-size:16px}
+  .betbox{flex-direction:row;align-items:center;justify-content:space-between;gap:4px;padding-right:4px}
+  .stepper{gap:2px}.stepper button{width:44px;height:44px;font-size:20px}.stepper b{min-width:44px;font-size:15px}
+  .winbox{display:grid;grid-template-columns:auto 1fr;align-items:baseline;column-gap:8px;align-content:center;text-align:left;height:auto}
+  .winbox b{font-size:18px}
+  .winbox .wintag{grid-column:1/-1;position:static;transform:none;margin:2px 0 0;padding:1px 8px;font-size:10.5px;border-width:1px;box-shadow:none;white-space:normal;text-align:center;justify-self:stretch}
+  .cluster{justify-content:space-evenly;gap:4px;padding:0}
+  .spin{width:52px;height:52px;margin:0}
+  .spin svg{width:28px;height:28px}
+  .float{font-size:12px;padding:1px 6px}
+  .sessline{flex-direction:row;gap:8px;font-size:10px}
+  .betpop{grid-template-columns:repeat(5,44px);left:0;right:auto;bottom:calc(100% + 8px);transform:none}
+  .autopop{left:auto;right:0;bottom:calc(100% + 6px);transform:none;max-height:calc(100dvh - 150px);overflow:auto}
+  .wintag{bottom:auto;top:-15px}
+}
+/* 窄的手機橫式（放大 200～300% 的筆電、小手機橫放）：左欄只留兩顆按鈕和窄的倍率牌，盤面多拿空間 */
+@media (min-height:256px) and (max-height:520px) and (max-width:699px) and (min-aspect-ratio:3/2) and (orientation:landscape){
+  .scene{grid-template-columns:52px auto minmax(176px,1fr);column-gap:10px;--bs:min(calc((100dvh - 20px) * var(--ratio)),calc(100vw - 270px))}
+  .left{padding-left:0;align-items:center;justify-content:flex-end;padding-bottom:8px}
+  .tablet{width:52px;padding:8px 2px 10px;gap:2px;border-radius:26px 26px 10px 10px}
+  .tablet small{font-size:9px;letter-spacing:0}
+  .tablet div{font-size:12px}.tablet div:last-child{font-size:18px}.tablet div:only-of-type{font-size:20px}
+  .console{max-width:176px}
+  .winbox{flex-direction:column;height:auto;gap:0;align-items:center}.winbox > span{white-space:nowrap}
+}
+/* 很矮（256～300 高）：操作區縮小，時鐘那行收起 */
+@media (min-height:256px) and (max-height:300px) and (orientation:landscape) and (min-aspect-ratio:3/2){
+  .console{gap:4px;padding:6px}
+  .stat{min-height:0;padding:2px 8px}
+  .stat b{font-size:15px}.winbox b{font-size:17px}
+  .spin{width:52px;height:52px}.spin svg{width:28px;height:28px}
+  .sessline{display:none}
+  .left{display:none}
+}
+/* 比 256 還矮（筆電放大 400%）：照 400 高排版，可以上下捲動，不把盤面縮成一點點 */
+@media (max-height:255px){
+  html,body{overflow-y:auto;height:auto}
+  .scene{height:400px;min-height:400px;--bs:min(calc(100vw - 16px),calc((400px - 206px) * var(--ratio)))}
+}
+/* 比 240 還窄（手機放大 200%）：操作區排成一欄，整頁可以捲動 */
+@media (max-width:239px){
+  html,body{overflow-y:auto;height:auto}
+  .scene{height:auto;min-height:100dvh;--bs:calc(100vw - 16px)}
+  .console{width:calc(100vw - 8px);grid-template-columns:1fr;grid-template-areas:"win" "bal" "bet" "ctl"}
+  .betbox{flex-direction:row;align-items:center;justify-content:space-between}
+}
