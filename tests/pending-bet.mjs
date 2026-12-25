@@ -2,6 +2,7 @@
  *   對照 同帳號重整會補單   1 換帳號不重送   2 後台逾時保留注單，恢復後自動補回   3 重連後自動補單，補完才能轉
  *   4 重整後不能搶在補單前轉   5 過期不重送   6 確定沒成立的注單會刪除   7 補回時用最新餘額   8 登入失效不無限重試
  *   9 過期又登入失效   10 存檔寫不進去時同一頁仍會補
+ *   11／12 查餘額時後台剛好失敗，不能丟掉登入權杖
  * 需要「補單進行中」的檢查用 hold() 擋住伺服器回應，不靠固定毫秒。
  * 用法：node pending-bet.mjs（PW_EXECUTABLE 可指定瀏覽器） */
 import { createRequire } from 'module';
@@ -17,8 +18,9 @@ const E = globalThis.SlotEngine;
 
 // 假的 FoxWS：帳號編號＝權杖（正式伺服器一定會在 player.id 回傳帳號編號）
 const FAKE = `window.FoxWSClient={newBetId:()=>'bet-'+Math.random().toString(36).slice(2,10),
- FoxWS:class{constructor(o){this.o=o;this.token=o.token;window.__net=this}
-  async connect(){const r=await __srv('auth',{},this.token);this.o.onState('ready',r)}
+ FoxWS:class{constructor(o){this.o=o;this.token=o.token;window.__net=this;
+   this.ws={close:()=>{this.o.onState('closed',{willRetry:true});setTimeout(()=>this.connect(),100)}}}   // 真的 foxws.js：連線關掉後會自動重連並重新驗證
+  async connect(){const r=await __srv('hello',{},this.token);this.o.onState('ready',r)}
   async request(op,d){const r=await __srv(op,d,this.token);if(r&&r.err){const e=new Error(r.err);e.code=r.err;e.data={};throw e}return r}}};`;
 
 const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html; charset=utf-8' };
@@ -43,9 +45,12 @@ const fails = [];
 
 /** mode：ok／not-received（沒送到）／backend_unavailable（已結算但沒收到結果）／其他字串（查 betId 後拒絕，回該錯誤碼） */
 async function world() {
-  const w = { bal: { A: 1000, B: 1000 }, rounds: new Map(), log: [], mode: 'ok', gate: null, cfgGate: null, expired: false, guests: 0 };
+  const w = { bal: { A: 1000, B: 1000 }, rounds: new Map(), log: [], mode: 'ok', gate: null, cfgGate: null, expired: false, guests: 0, authFail: 0, wiped: false };
   const ctx = await browser.newContext();
   await ctx.exposeFunction('__srv', async (op, d, tk) => {
+    if (op === 'hello') { w.wiped = false; op = 'auth'; }
+    else if (op === 'auth' && w.authFail > 0) { w.authFail--; w.wiped = true; return { err: 'backend_unavailable' }; }   // 閘道：auth 失敗時會清掉這條連線的權杖
+    else if (w.wiped && (op === 'spin' || op === 'history')) return { err: 'unauthorized' };
     if (op === 'auth' && w.expired) { w.guests++; return { player: { id: 'G' + w.guests, balance: 100000 }, token: 'G' + w.guests }; }   // 後台：訪客權杖過期會開新訪客
     if (w.expired && (op === 'spin' || op === 'history')) return { err: 'unauthorized' };
     if (op === 'auth') return { player: { id: tk, balance: w.bal[tk] ?? 1000 } };
@@ -163,7 +168,18 @@ const CASES = {
     h.w.mode = 'ok'; ok(await h.unlocked(), '沒有補回');
     ok(h.w.rounds.size === 1 && h.w.log.length > 1, '沒有以同一個 betId 重送'); ok(await h.bal() === h.w.bal.A, '餘額與伺服器不同');
   },
+  async '11 補回後查餘額剛好失敗：不丟登入權杖，自動恢復'(h, ok) { await authHiccup(h, ok, false); },
+  async '12 過期後查餘額剛好失敗：不丟登入權杖，自動恢復'(h, ok) { await authHiccup(h, ok, true); },
 };
+async function authHiccup(h, ok, expired) {
+  await lose(h, 'backend_unavailable'); await h.drop();
+  if (expired) await h.page.evaluate(() => { const k = 'foxslot-pending-cascading-A', p = JSON.parse(localStorage.getItem(k)); p.at = 0; localStorage.setItem(k, JSON.stringify(p)); });
+  h.w.bal.A = 555; h.w.mode = 'ok'; h.w.authFail = 1; await h.reconnect();
+  ok(await h.unlocked(), '沒有恢復'); ok(h.w.authFail === 0, '沒有走到查餘額');
+  ok(await h.page.evaluate(() => localStorage.getItem('foxslot-token')) === 'A', '登入權杖被刪');
+  ok(await h.bal() === 555 && !(await h.pend()) && h.w.rounds.size === 1, '餘額或注單不對');
+  h.w.mode = 'ok'; await h.spin(); ok(h.w.rounds.size === 2, '恢復後不能旋轉');
+}
 
 await Promise.all(Object.entries(CASES).map(async ([name, fn]) => {
   const bad = [];

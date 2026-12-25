@@ -17,18 +17,20 @@ const until = async (fn, ms = 10000) => { for (const end = Date.now() + ms; Date
 
 function world(t) {
   mem.clear(); mem.set('foxslot-token', 'A'); mem.set('foxslot-ws', 'ws://fake/ws');
-  const w = { bal: { A: 1000, B: 1000 }, rounds: new Map(), log: [], mode: 'ok', net: null, events: [], expired: false, guests: 0 };
+  const w = { bal: { A: 1000, B: 1000 }, rounds: new Map(), log: [], mode: 'ok', net: null, events: [], expired: false, guests: 0, authFail: 0, wiped: false };
   let n = 0;
   globalThis.fetch = async () => ({ json: async () => ({ spki: 'x' }) });
   globalThis.FoxWSClient = {
     newBetId: () => `bet-${++n}`,
     FoxWS: class {
-      constructor(o) { this.o = o; this.token = o.token; this.state = 'idle'; w.net = this; }
+      constructor(o) { this.o = o; this.token = o.token; this.state = 'idle'; w.net = this; this.ws = { close: () => { this.down(); setTimeout(() => this.up(), 20); } }; }   // 真的 foxws.js：連線關掉後會自動重連
       async connect() { if (this.state !== 'ready') this.up(); }
-      up() { this.state = 'ready'; this.player = { id: this.token, balance: w.bal[this.token] }; this.o.onState('ready', { player: this.player }); }
+      up() { w.wiped = false; this.state = 'ready'; this.player = { id: this.token, balance: w.bal[this.token] }; this.o.onState('ready', { player: this.player }); }
       down() { this.state = 'closed'; this.o.onState('closed', { willRetry: true }); }
       async request(op, d) {
         const tk = this.token, fail = code => { throw Object.assign(new Error(code), { code, data: {} }); };
+        if (op === 'auth' && w.authFail > 0) { w.authFail--; w.wiped = true; fail('backend_unavailable'); }   // 閘道：auth 失敗時會清掉這條連線的權杖
+        if (w.wiped && op !== 'auth') fail('unauthorized');
         if (op === 'auth' && w.expired) { w.guests++; return { player: { id: 'G' + w.guests, balance: 100000 } }; }   // 後台：訪客權杖過期會開新訪客
         if (w.expired) fail('unauthorized');
         if (op === 'history') return { rounds: [] };
@@ -114,4 +116,21 @@ test('Cocos：存檔寫不進去時，同一頁仍會補回', async t => {
   ls.setItem = () => { throw new Error('QuotaExceededError'); };
   w.mode = 'backend_unavailable'; await assert.rejects(a.spin('cascading', 10), e => e.code === 'backend_unavailable');
   w.mode = 'ok'; await a.session(); assert.equal(a.owed, false); assert.equal(w.rounds.size, 1); assert.equal(w.events.at(-1).kind, 'settled');
+});
+
+for (const expired of [false, true]) test(`Cocos：${expired ? '過期' : '補回'}後查餘額剛好失敗，自動恢復且不當成登入失效`, async t => {
+  const { w, open } = world(t); const { a } = await open();
+  w.mode = 'backend_unavailable'; await assert.rejects(a.spin('cascading', 10)); w.net.down();
+  if (expired) mem.set(KEY('A'), JSON.stringify({ ...pend(), at: 0 }));
+  w.bal.A = 555; w.mode = 'ok'; w.authFail = 1; w.net.up();
+  assert.ok(await until(() => !a.owed), '沒有恢復'); assert.equal(w.authFail, 0);
+  assert.ok(!w.events.some(e => e.kind === 'signedOut')); assert.equal(w.events.at(-1).balance, 555); assert.equal(mem.get('foxslot-token'), 'A');
+  await a.spin('cascading', 10); assert.equal(w.rounds.size, 2);
+});
+
+test('Cocos：瀏覽器停用儲存空間（讀、寫、刪都丟例外）仍能連線與旋轉', async t => {
+  const { open } = world(t);
+  const sys = globalThis.__ccSys, ls = sys.localStorage, no = () => { throw new Error('SecurityError'); };
+  t.after(() => { sys.localStorage = ls; }); sys.localStorage = { getItem: no, setItem: no, removeItem: no };
+  const { a } = await open(); await a.spin('cascading', 10); assert.equal(a.owed, false);
 });

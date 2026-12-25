@@ -540,14 +540,13 @@
       if (err && !REJECTED.includes(err.code)) return false;
       // 重送拿到的 balance 是那一局當時的餘額，之後可能又玩過別的遊戲，所以重新查一次
       if (r && !r.replayed) bal = r.balance;
-      else {
-        bal = await freshBalance();
-        if (bal === null) bal = r ? r.balance : err.data && err.data.balance;
-      }
+      else if (err && err.data && typeof err.data.balance === 'number') bal = err.data.balance;
+      else bal = await freshBalance();
+      if (bal === null) return false;
     }
     if (acct !== S.acct) return false;
     clearPend(acct, p.betId);
-    if (typeof bal === 'number') S.bal = bal;
+    S.bal = bal;
     if (err) await onRejected(err);
     await syncHistory();
     S.owed = false; ui();
@@ -562,16 +561,23 @@
     resumeTimer = setTimeout(resumePending, Math.min(30000, 2000 * Math.pow(2, resumeTries++)));
   }
   /** 向伺服器查目前帳號的最新餘額；查不到回 null，登入失效丟出 unauthorized。
-   *  先查 history：訪客權杖過期時，直接 auth 會讓後台開一個新訪客，history 則只會被拒絕 */
+   *  先查 history：訪客權杖過期時，直接 auth 會讓後台開一個新訪客，history 則只會被拒絕。
+   *  auth 沒成功時閘道會清掉這條連線的權杖，之後的請求都會被當成未登入；所以關掉連線，讓它用原權杖重連（重連後會再補一次） */
   async function freshBalance() {
-    const acct = S.acct;
+    const acct = S.acct, ws = net.ws;
+    let asked = false;
     try {
       await net.request('history', { game: GAME, limit: 1 });
+      asked = true;
       const { player } = await net.request('auth', { token: net.token });
       if (!player || acct !== S.acct) return null;
       if ((player.id ?? null) !== acct) throw Object.assign(new Error('登入已失效'), { code: 'unauthorized' });
       return player.balance;
-    } catch (e) { if (e.code === 'unauthorized') throw e; return null; }
+    } catch (e) {
+      if (e.code === 'unauthorized') throw e;
+      if (asked) { try { ws.close(); } catch (x) { /* 已關閉 */ } }
+      return null;
+    }
   }
   async function onRejected(e) {
     if (e.code === 'game_disabled') S.gameOff = true;
