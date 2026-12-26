@@ -138,6 +138,10 @@ export class SlotBase extends Component {
   rng!: () => number;
   api = new GameApi();
   online = false;                 // true：伺服器模式（結果與餘額由後台決定）；false：離線示範
+  private gotBal = false;           // 伺服器模式下已經拿到伺服器餘額（還沒拿到時餘額顯示「—」）
+  private linkTimer: any = null;    // 第一次連不上時的重試計時
+  private linkTries = 0;
+  private downShown = false;        // 「連不到伺服器」已提示過（重試時不重複跳）
   private localBal = START_BALANCE; // 離線示範用的本機點數（伺服器模式下不動它）
   private betLo = 0;                // 後台允許的投注範圍（BETS 的索引）
   private betHi = BETS.length - 1;
@@ -236,29 +240,66 @@ export class SlotBase extends Component {
   }
 
   /* ================= 連線後台 ================= */
-  /** 取得伺服器上的帳號與餘額；連不到就留在離線示範模式 */
+  /** 連伺服器取得帳號與餘額。連不到時停用旋轉並自動重連（與網頁版相同，2026-12-26 產品決定），不改用本機點數。
+   *  只有沒設定閘道（?ws= 留空）、原生平台（沒有 WebCrypto，這版只上網頁建置）或沒填公鑰的非本機環境，才是離線示範模式。 */
   private async connect() {
     if (!this.api.enabled) return;
-    const S = this.S;
+    if (sys.isNative) {
+      this.banner('離線示範模式', '原生版還不支援伺服器連線，點數只存在本機', 1800);
+      return;
+    }
+    this.online = true;
     this.api.game = this.def.gameId;
     this.api.onPending = ev => this.pendingDone(ev);
-    S.busy = true; this.ui();
-    let why = '連不到伺服器，點數只存在本機';
-    try {
-      const p = await this.api.session();
-      this.online = true;
-      S.bal = p.balance;
-    } catch (e) {
-      this.online = false;
-      if (['frozen', 'no_server_key'].includes(e.code)) why = e.message;
-      S.bal = this.localBal;
-    }
-    if (this.api.signedOut) { S.busy = false; this.ui(); return; }   // pendingDone 已提示
-    const closed = this.online ? await this.loadGameConfig() : '';
-    S.busy = false; this.ui();
-    if (!this.online) this.banner('離線示範模式', why, 1800);
-    else if (closed) this.banner('遊戲維護中', closed, 2400);
+    this.api.onLink = player => this.linkChanged(player);
+    this.ui();
+    await this.tryConnect();
   }
+
+  /** 第一次連線（失敗後定時再試；連上過之後的斷線由 foxws.js 自動重連） */
+  private async tryConnect() {
+    clearTimeout(this.linkTimer);
+    const S = this.S;
+    let p: any;
+    try {
+      p = await this.api.session();
+    } catch (e) {
+      if (this.api.signedOut) { this.ui(); return; }   // pendingDone 已提示
+      if (e.code === 'no_server_key') {   // 沒填公鑰又不是本機開發：不連線，留在離線示範
+        this.online = false; S.bal = this.localBal; this.ui();
+        this.banner('離線示範模式', e.message, 1800);
+        return;
+      }
+      const net = ['network', 'timeout', 'closed', 'disconnected', 'protocol', 'backend_unavailable'].includes(e.code);
+      const wait = e.code === 'frozen' ? 30000 : net ? Math.min(15000, 2000 * Math.pow(2, this.linkTries++)) : 30000;
+      this.linkTimer = setTimeout(() => this.tryConnect(), wait);
+      this.ui();
+      if (e.code === 'frozen') { if (!this.downShown) { this.downShown = true; this.frozenNotice(e.message); } }
+      else if (!this.downShown) { this.downShown = true; this.banner('連不到伺服器', net ? '旋轉暫停，正在自動重新連線' : `${e.message}（稍後自動重試）`, 1800); }
+      return;
+    }
+    this.linkTries = 0;
+    if (!this.owed && !S.busy) S.bal = p.balance;
+    this.gotBal = true;
+    const closed = await this.loadGameConfig();
+    this.ui();
+    if (closed) this.banner('遊戲維護中', closed, 2400);
+    else if (this.downShown) this.banner('已連上伺服器', '可以繼續旋轉', 1200);
+    this.downShown = false;
+  }
+
+  /** 連線狀態改變（含連上過之後的斷線與自動重連）：更新按鈕；重連後同步伺服器餘額 */
+  private linkChanged(player?: any) {
+    const S = this.S;
+    if (this.api.link === 'ready' && player && typeof player.balance === 'number' && !S.busy && !this.owed) {
+      S.bal = player.balance;
+      this.gotBal = true;
+    }
+    this.ui();
+  }
+
+  /** 伺服器模式下要連著線才能旋轉 */
+  private get linkOk() { return !this.online || this.api.link === 'ready'; }
 
   /** 讀後台的遊戲設定：套用投注範圍；遊戲關閉時回傳維護訊息 */
   private async loadGameConfig(): Promise<string> {
@@ -315,13 +356,26 @@ export class SlotBase extends Component {
     await this.banner(title, (err && err.message) || '連線錯誤', 1800);
   }
 
+  /** 重設為 START_BALANCE：只有餘額低於目前允許的最低投注時才能用，不限次數（2026-12-26 產品決定）。伺服器也會檢查 */
   private async resetBalance() {
     const S = this.S;
     if (S.busy) return;
     if (this.api.signedOut) { this.signedOutNotice(); return; }
+    const min = BETS[this.betLo];
+    if (S.bal >= min) { await this.banner('還不能重設', `餘額低於 ${fmt(min)} 時才能重設為 ${fmt(START_BALANCE)}`, 1800); return; }
     if (this.online) {
+      if (!this.linkOk) { await this.banner('連不到伺服器', '連上後才能重設', 1600); return; }
       S.busy = true; this.ui();
-      try { S.bal = (await this.api.reset()).balance; } catch (e) { S.busy = false; await this.netError(e); }
+      try { S.bal = (await this.api.reset()).balance; } catch (e) {
+        S.busy = false;
+        if (e.code === 'reset_not_needed') {   // 伺服器上的餘額其實還夠（例如別的分頁剛贏分）
+          if (e.data && typeof e.data.balance === 'number') S.bal = e.data.balance;
+          this.ui();
+          await this.banner('還不能重設', e.message, 1800);
+          return;
+        }
+        await this.netError(e);
+      }
       S.busy = false;
     } else {
       S.bal = START_BALANCE;
@@ -329,6 +383,7 @@ export class SlotBase extends Component {
     }
     this.ui();
   }
+
 
   /* ================= 小工具 ================= */
   sleep(ms: number) { return new Promise<void>(r => setTimeout(r, this.S.turbo ? ms * TURBO_SPEED : ms)); }
@@ -574,17 +629,17 @@ export class SlotBase extends Component {
   /* ================= 介面更新 ================= */
   ui() {
     const S = this.S, b = this.bet();
-    this.balLabel.string = fmt(S.bal);
+    this.balLabel.string = this.online && !this.gotBal ? '—' : fmt(S.bal);
     this.betLabel.string = fmt(b);
     this.betMinus.disabled = S.busy || S.bi <= this.betLo;
     this.betPlus.disabled = S.busy || S.bi >= this.betHi;
-    this.spinBtn.disabled = S.busy || (!this.api.signedOut && (S.bal < b || this.owed));   // 登入失效時保持可按，按了會再提示一次
+    this.spinBtn.disabled = S.busy || (!this.api.signedOut && (S.bal < b || this.owed || !this.linkOk));   // 登入失效時保持可按，按了會再提示一次
     const running = S.autoOn && !S.stop;
     this.autoBtn.on = running;
     this.autoBtn.fg = running ? C.dark : C.ink;
     this.autoBadge.active = running;
     if (running) this.autoBadgeLabel.string = S.auto === Infinity ? '∞' : String(S.auto + (S.busy ? 1 : 0));
-    this.autoBtn.disabled = S.autoOn ? false : (S.busy || this.api.signedOut || S.bal < b || this.owed);
+    this.autoBtn.disabled = S.autoOn ? false : (S.busy || this.api.signedOut || S.bal < b || this.owed || !this.linkOk);
     this.turboBtn.on = S.turbo;
   }
 
@@ -592,7 +647,7 @@ export class SlotBase extends Component {
   async play() {
     const S = this.S;
     if (this.api.signedOut && !S.busy) { S.stop = true; this.signedOutNotice(); return; }
-    if (S.busy || S.bal < this.bet() || this.owed) return;
+    if (S.busy || S.bal < this.bet() || this.owed || !this.linkOk) return;
     S.busy = true;
     const B = this.bet();
     S.bal = round2(S.bal - B);
@@ -648,7 +703,7 @@ export class SlotBase extends Component {
   private async autoLoop() {
     const S = this.S;
     S.autoOn = true; S.stop = false; this.ui();
-    while (S.auto > 0 && S.bal >= this.bet() && !S.stop) {
+    while (S.auto > 0 && S.bal >= this.bet() && !S.stop && this.linkOk) {
       S.auto--; this.ui();
       await this.play();
       if (S.leave) break;
@@ -663,7 +718,7 @@ export class SlotBase extends Component {
   private onAuto() {
     const S = this.S;
     if (S.autoOn) { S.stop = true; S.auto = 0; this.ui(); return; }
-    if (S.busy || S.bal < this.bet() || this.owed) return;
+    if (S.busy || S.bal < this.bet() || this.owed || !this.linkOk) return;
     if (this.autopop.active) this.closeAutopop();
     else { this.autopop.active = true; this.catcher.active = true; spawnFx(this.autopop, 0.3); }
   }
@@ -671,7 +726,7 @@ export class SlotBase extends Component {
   private startAuto(n: number) {
     const S = this.S;
     this.closeAutopop();
-    if (S.busy || S.autoOn || S.bal < this.bet() || this.owed) return;
+    if (S.busy || S.autoOn || S.bal < this.bet() || this.owed || !this.linkOk) return;
     this.au.ensure();
     S.auto = n < 0 ? Infinity : n;
     this.autoLoop();
@@ -812,8 +867,10 @@ export class SlotBase extends Component {
     sw(cy, this.S.turbo, b => { this.toggleTurbo(); b.on = this.S.turbo; });
     cy = row('餘額');
     new Btn(c, 150, 34, w / 2 - 80, cy, P.sm, `重設為 ${fmt(START_BALANCE)}`, 13, () => this.resetBalance());
+    y = this.para(c, '餘額低於最低投注時才能重設，不限次數。', y, w, 12, C.mute);
     y -= 6;
-    const mode = this.online ? '目前為伺服器模式：每局結果與點數由後台決定。' : '目前為離線示範模式：點數只存在本機。';
+    const mode = !this.online ? '目前為離線示範模式：點數只存在本機。'
+      : this.linkOk ? '目前為伺服器模式：每局結果與點數由後台決定。' : '目前為伺服器模式，但連不到伺服器：旋轉暫停，正在自動重新連線。';
     y = this.para(c, mode + '本作品為示範，所有點數皆為虛擬，無法兌換、無任何真實金錢。音樂與音效為即時合成（網頁平台），需要先點擊畫面才會發聲。', y, w, 12, C.mute);
     return -y + 10;
   }

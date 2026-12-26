@@ -217,6 +217,7 @@
     ab.innerHTML = 'Auto' + (running ? `<small>${left}</small>` : '');
     ab.disabled = S.autoOn ? false : (S.busy || S.bal < bet() || !canPlay());
     $('turbo').classList.toggle('on', S.turbo);
+    $('resetBal').disabled = S.busy || S.bal >= BETS[0];
   }
 
   function renderHist() {
@@ -859,10 +860,16 @@
   $('mVol').oninput = function () { AU.mv = this.value / 100; saveAU(); actx(); applyVol(); if (AU.music) startMusic(); };
   $('sVol').oninput = function () { AU.sv = this.value / 100; saveAU(); actx(); applyVol(); };
   $('sVol').onchange = () => sfx('win', 2);
+  // 重設餘額：只有餘額低於最低投注時才能用，不限次數（2026-12-26 產品決定）；伺服器也會檢查
   $('resetBal').onclick = async () => {
     if (S.busy) return;
+    if (S.bal >= BETS[0]) { netNotice(`餘額低於 ${fmt(BETS[0])} 時才能重設`, null, 3000); return; }
     if (!ONLINE) { put({ ...cur(), bal: START_BALANCE }); ui(); flashBal(); return; }
-    try { S.bal = (await net.request('reset', {})).balance; ui(); flashBal(); } catch (e) { netNotice(e.message, null, 3000); }
+    if (S.net !== 'ready') { netNotice('連上伺服器後才能重設', null, 3000); return; }
+    try { S.bal = (await net.request('reset', { game: GAME })).balance; ui(); flashBal(); } catch (e) {
+      if (e.data && typeof e.data.balance === 'number' && !S.busy) { S.bal = e.data.balance; ui(); }
+      netNotice(e.message, null, 3000);
+    }
   };
   document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('.modal').classList.remove('show'); });
   [mSet, mLeave].forEach(m => m.addEventListener('click', e => { if (e.target === m) m.classList.remove('show'); }));

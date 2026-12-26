@@ -37,6 +37,7 @@ function world(t) {
         if (op === 'auth' && w.expired) { w.guests++; return { player: { id: 'G' + w.guests, balance: 100000 } }; }   // 後台：訪客權杖過期會開新訪客
         if (w.expired) fail('unauthorized');
         if (op === 'history') return { rounds: [] };
+        if (op === 'reset') { w.lastReset = d; return { balance: 100000 }; }
         if (op === 'auth') return { player: { id: tk, balance: w.bal[tk] } };
         w.log.push({ tk, betId: d.betId });
         await tick(5);
@@ -202,4 +203,36 @@ test('Cocos：正式網站不記住 ?ws=，也清掉以前記住的；本機開�
   assert.equal(at('game.test', '?ws=wss://evil.test/ws'), 'wss://evil.test/ws');   // 這次仍會用，但沒有公鑰或簽章不符都連不上
   assert.equal(mem.get('foxslot-ws'), undefined); assert.equal(at('game.test', ''), 'wss://game.test/ws');
   assert.equal(at('localhost', '?ws=ws://127.0.0.1:9/ws'), 'ws://127.0.0.1:9/ws'); assert.equal(at('localhost', ''), 'ws://127.0.0.1:9/ws');
+});
+
+test('Cocos：連線狀態 connecting → ready，斷線為 down、重連回 ready，並通知畫面', async t => {
+  const { w } = world(t);
+  const a = new GameApi(); a.game = 'line'; t.after(() => clearTimeout(a.timer));
+  const seen = [];
+  a.onLink = p => seen.push([a.link, p && p.balance]);
+  assert.equal(a.link, 'idle');
+  await a.session();
+  assert.equal(a.link, 'ready');
+  assert.deepEqual(seen.at(-1), ['ready', 1000]);
+  w.net.down();
+  assert.equal(a.link, 'down');
+  w.net.up();
+  assert.equal(a.link, 'ready');
+});
+
+test('Cocos：第一次就連不上時 link 為 down（畫面停用旋轉、不改用本機點數）', async t => {
+  const { w } = world(t);
+  w.authError = 'network';
+  const a = new GameApi(); a.game = 'line';
+  await assert.rejects(a.session(), e => e.status === 0);
+  assert.equal(a.link, 'down');
+  w.authError = null;
+  await a.session();
+  assert.equal(a.link, 'ready');
+});
+
+test('Cocos：重設餘額會帶這款遊戲代號（伺服器用這款的最低投注判斷）', async t => {
+  const { w, open } = world(t); const { a } = await open('way');
+  await a.reset();
+  assert.deepEqual(w.lastReset, { game: 'way' });
 });
