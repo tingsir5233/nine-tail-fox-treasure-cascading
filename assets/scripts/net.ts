@@ -1,12 +1,13 @@
 /* 九尾狐寶藏 — 伺服器連線（三款共用，Cocos 版）。
  * 所有連線、驗證、投注都走 WebSocket 閘道（FOXWS1 加密協定，實作在插件腳本 foxws.js → globalThis.FoxWSClient）；
  * 素材仍由一般 HTTP 載入。每局結果、餘額都由後台決定，前端只負責播放。
- * 連不到伺服器時 SlotBase 會改用離線示範模式（本機 engine.js、本機點數）。
+ * 連不到伺服器時停用旋轉並自動重連（與網頁版相同，2026-12-26 產品決定），不會改用本機點數。
+ * 只有沒設定閘道（?ws= 留空）或原生平台時才是離線示範模式（本機 engine.js、本機點數）。
  *
  * 伺服器：網頁版預設連同一個網址的 /ws（本機開發與原生平台用 DEFAULT_WS）；網址加 ?ws=<wss 網址> 可改用其他閘道（會記住），?ws= 留空則固定離線。
  * SERVER_KEY 正式上線時必填。
  * SERVER_KEY 是閘道的簽章公鑰（後台 gateway 執行 npm run keygen 取得），用來確認連到的是真的伺服器。
- * 原生平台（iOS／Android）需要 WebCrypto：JSB 沒有內建，連不上時會自動留在離線示範模式。 */
+ * 原生平台（iOS／Android）需要 WebCrypto：JSB 沒有內建。這版只上網頁建置（Web Mobile／Web Desktop），原生平台固定是離線示範模式。 */
 import { sys } from 'cc';
 
 export const DEFAULT_WS = 'ws://127.0.0.1:8090/ws';
@@ -62,6 +63,10 @@ export class GameApi {
   signedOut = false;
   /** 待補注單處理完、登入失效或帳號停用時呼叫（可能在背景重連後發生） */
   onPending: (ev: PendingEvent) => void = () => { /* 由 SlotBase 設定 */ };
+  /** 連線狀態：ready 才能旋轉。connecting＝第一次連線中；down＝斷線或連不上（背景重連中） */
+  link: 'idle' | 'connecting' | 'ready' | 'down' = 'idle';
+  /** 連線狀態改變時呼叫；ready 時帶伺服器上的帳號（含餘額） */
+  onLink: (player?: PlayerInfo) => void = () => { /* 由 SlotBase 設定 */ };
   private ws: any = null;
   private acct: any = null;        // 目前連線的帳號編號（伺服器給的 player.id）
   private spinning = false;        // 有一注正在等回應：由 spin() 處理，不另外補
@@ -114,13 +119,20 @@ export class GameApi {
         url: this.base, serverKey, token: this.myToken,
         onToken: (t: string | null) => this.setToken(t),
         onState: (st: string, info: any) => {
-          if (st === 'ready') { this.frozen = false; this.acct = info.player && info.player.id != null ? info.player.id : null; this.resumePending(); }
-          else if (st === 'closed') { this.cut = true; if (info.error) { this.checkAccount(info.error); this.stopped(info); } }
+          if (st === 'ready') { this.frozen = false; this.acct = info.player && info.player.id != null ? info.player.id : null; this.resumePending(); this.setLink('ready', info.player); }   // 先補單（會同步設好 owed），畫面才知道要不要等
+          else if (st === 'closed') { this.cut = true; this.setLink('down'); if (info.error) { this.checkAccount(info.error); this.stopped(info); } }
+          else if (st === 'connecting' && this.link !== 'ready') this.setLink(this.link === 'down' ? 'down' : 'connecting');
         },
       });
     }
-    try { await this.ws.connect(); } catch (e) { this.checkAccount(e); throw toApiError(e); }
+    try { await this.ws.connect(); } catch (e) { this.setLink('down'); this.checkAccount(e); throw toApiError(e); }
     return this.ws;
+  }
+
+  private setLink(st: 'idle' | 'connecting' | 'ready' | 'down', player?: PlayerInfo) {
+    if (st === this.link && st !== 'ready') return;
+    this.link = st;
+    try { this.onLink(player); } catch (e) { /* 畫面錯誤不影響連線 */ }
   }
 
   /** 開發用：沒有釘選公鑰時向同一台閘道取（正式環境請填 SERVER_KEY） */
@@ -193,7 +205,8 @@ export class GameApi {
     } finally { this.spinning = false; }
   }
   config(): Promise<{ games: { id: string; enabled: boolean; message: string; minBet: number; maxBet: number }[] }> { return this.call('config'); }
-  reset(): Promise<{ balance: number }> { return this.call('reset'); }
+  /** 餘額低於這款的最低投注時才能重設（2026-12-26 產品決定）；不然伺服器回 reset_not_needed */
+  reset(): Promise<{ balance: number }> { return this.call('reset', this.game ? { game: this.game } : {}); }
 
   /* ---------- 待補注單（規則與網頁版 app.js 相同） ---------- */
   private readPend(): Pending | null {
